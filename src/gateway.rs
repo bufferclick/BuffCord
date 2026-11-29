@@ -80,11 +80,12 @@ impl GatewayContext {
                             .and_then(|u| u.get("id"))
                             .or_else(|| m.get("user_id"))
                             .and_then(Value::as_str);
-                        if uid == Some(self.self_user_id.as_str()) {
-                            if let Some(rlist) = m.get("roles").and_then(Value::as_array) {
-                                for r in rlist.iter().filter_map(Value::as_str) {
-                                    roles.insert(r.to_string());
-                                }
+                        if uid != Some(self.self_user_id.as_str()) {
+                            continue;
+                        }
+                        if let Some(rlist) = m.get("roles").and_then(Value::as_array) {
+                            for r in rlist.iter().filter_map(Value::as_str) {
+                                roles.insert(r.to_string());
                             }
                         }
                     }

@@ -11,7 +11,9 @@ mod notify;
 mod plugins;
 mod ui;
 
-use accounts::{profile_webview_dir, AccountStore, DEFAULT_DISCORD_URL, DISCORD_LOGIN_URL};
+use accounts::{
+    profile_webview_dir, AccountStore, AuthenticatedAccount, DEFAULT_DISCORD_URL, DISCORD_LOGIN_URL,
+};
 use config::{data_dir, BuffCordConfig};
 use gateway::{spawn_ping_daemon, GatewayHandle, PingNotification};
 use ipc::{IpcRequest, StateSnapshot};
@@ -43,11 +45,11 @@ const LAUNCHER_URL: &str = "buffcord://localhost/login";
 
 #[derive(Debug)]
 enum AppEvent {
-    TrayIcon(TrayIconEvent),
+    TrayIcon(Box<TrayIconEvent>),
     Menu(MenuEvent),
     Ipc(String),
     HibernateTimerFired(u64),
-    GatewayPing(PingNotification),
+    GatewayPing(Box<PingNotification>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +161,7 @@ impl AppState {
             known_uid,
             alert_everyone,
             move |ping| {
-                let _ = proxy_clone.send_event(AppEvent::GatewayPing(ping));
+                let _ = proxy_clone.send_event(AppEvent::GatewayPing(Box::new(ping)));
             },
         ));
     }
@@ -444,17 +446,20 @@ fn handle_ipc(
             avatar,
             token,
         } => {
-            let active_id = match state.accounts.active_profile_id.clone() {
-                Some(id) => id,
-                None => state.accounts.create_pending_profile().profile_id,
-            };
+            let active_id = state
+                .accounts
+                .active_profile_id
+                .clone()
+                .unwrap_or_else(|| state.accounts.create_pending_profile().profile_id);
             if state.accounts.record_authenticated_account(
                 &active_id,
-                user_id,
-                username,
-                global_name,
-                avatar,
-                token,
+                AuthenticatedAccount {
+                    discord_user_id: user_id,
+                    username,
+                    global_name,
+                    avatar_hash: avatar,
+                    token,
+                },
             ) {
                 let _ = state.accounts.save_to(&state.data_dir);
             }
@@ -568,7 +573,7 @@ fn main() {
 
     let tray_proxy = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
-        let _ = tray_proxy.send_event(AppEvent::TrayIcon(event));
+        let _ = tray_proxy.send_event(AppEvent::TrayIcon(Box::new(event)));
     }));
 
     let menu_proxy = proxy.clone();
@@ -749,7 +754,7 @@ fn main() {
 
             Event::UserEvent(AppEvent::TrayIcon(tray_ev)) => {
                 let should_restore = matches!(
-                    tray_ev,
+                    *tray_ev,
                     TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,

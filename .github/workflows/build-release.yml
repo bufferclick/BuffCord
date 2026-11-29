@@ -39,7 +39,31 @@ jobs:
         run: cargo test --verbose
 
       - name: Run Clippy lints
-        run: cargo clippy --all-targets -- -D warnings
+        shell: pwsh
+        run: |
+          $output = cargo clippy --all-targets --message-format=json -- -D warnings 2>&1
+          $code = $LASTEXITCODE
+          foreach ($line in $output) {
+            if ($line -is [string] -and $line.StartsWith("{")) {
+              try {
+                $obj = $line | ConvertFrom-Json
+                if ($obj.reason -eq "compiler-message" -and $obj.message.level -in @("error", "warning")) {
+                  $span = $obj.message.spans | Where-Object { $_.is_primary } | Select-Object -First 1
+                  $msg = ($obj.message.rendered -replace "`r?`n", " ").Trim()
+                  if ($span) {
+                    Write-Host "::error file=$($span.file_name),line=$($span.line_start)::$msg"
+                  } else {
+                    Write-Host "::error::$msg"
+                  }
+                }
+              } catch {
+                Write-Host $line
+              }
+            } else {
+              Write-Host $line
+            }
+          }
+          exit $code
 
       - name: Build release BC.exe
         run: cargo build --release --bin BC

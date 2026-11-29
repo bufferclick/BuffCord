@@ -98,6 +98,14 @@ pub struct AccountStore {
     pub accounts: Vec<AccountEntry>,
 }
 
+pub struct AuthenticatedAccount {
+    pub discord_user_id: String,
+    pub username: String,
+    pub global_name: Option<String>,
+    pub avatar_hash: Option<String>,
+    pub token: Option<String>,
+}
+
 impl AccountStore {
     pub fn load_from(dir: &Path) -> Self {
         let path = dir.join("accounts.json");
@@ -142,12 +150,15 @@ impl AccountStore {
     pub fn record_authenticated_account(
         &mut self,
         profile_id: &str,
-        discord_user_id: String,
-        username: String,
-        global_name: Option<String>,
-        avatar_hash: Option<String>,
-        token: Option<String>,
+        info: AuthenticatedAccount,
     ) -> bool {
+        let AuthenticatedAccount {
+            discord_user_id,
+            username,
+            global_name,
+            avatar_hash,
+            token,
+        } = info;
         let encrypted_token = token
             .as_deref()
             .filter(|t| !t.trim().is_empty())
@@ -175,7 +186,8 @@ impl AccountStore {
             let old_profile_id = existing_id;
             self.accounts[existing_idx].profile_id = profile_id.to_string();
             self.accounts.retain(|a| {
-                a.profile_id == profile_id || a.discord_user_id.as_deref() != Some(&discord_user_id)
+                a.profile_id == profile_id
+                    || a.discord_user_id.as_deref() != Some(discord_user_id.as_str())
             });
             // If we somehow left two with same profile_id, keep the first (updated) one
             let mut seen = false;
@@ -228,15 +240,16 @@ impl AccountStore {
         let Ok(enc) = protect_string(trimmed) else {
             return false;
         };
-        if let Some(entry) = self
+        let Some(entry) = self
             .accounts
             .iter_mut()
             .find(|a| a.profile_id == profile_id)
-        {
-            if entry.encrypted_token.as_deref() != Some(enc.as_str()) {
-                entry.encrypted_token = Some(enc);
-                return true;
-            }
+        else {
+            return false;
+        };
+        if entry.encrypted_token.as_deref() != Some(enc.as_str()) {
+            entry.encrypted_token = Some(enc);
+            return true;
         }
         false
     }
@@ -323,21 +336,25 @@ mod tests {
         let p1 = store.create_pending_profile();
         assert!(store.record_authenticated_account(
             &p1.profile_id,
-            "100001".to_string(),
-            "buffer_main".to_string(),
-            Some("Buffer".to_string()),
-            Some("abc123".to_string()),
-            Some("secret_token_one".to_string()),
+            AuthenticatedAccount {
+                discord_user_id: "100001".to_string(),
+                username: "buffer_main".to_string(),
+                global_name: Some("Buffer".to_string()),
+                avatar_hash: Some("abc123".to_string()),
+                token: Some("secret_token_one".to_string()),
+            },
         ));
 
         let p2 = store.create_pending_profile();
         assert!(store.record_authenticated_account(
             &p2.profile_id,
-            "200002".to_string(),
-            "buffer_alt".to_string(),
-            None,
-            None,
-            Some("secret_token_two".to_string()),
+            AuthenticatedAccount {
+                discord_user_id: "200002".to_string(),
+                username: "buffer_alt".to_string(),
+                global_name: None,
+                avatar_hash: None,
+                token: Some("secret_token_two".to_string()),
+            },
         ));
 
         assert_eq!(store.public_list().len(), 2);
