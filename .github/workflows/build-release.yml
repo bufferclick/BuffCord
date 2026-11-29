@@ -56,7 +56,7 @@ jobs:
               } catch {
                 Write-Host $line
               }
-            } elseif ($line -is [string] -and $line -match "FAILED|panicked at|assertion") {
+            } elseif ($line -is [string] -and $line -cmatch "FAILED|panicked at") {
               Write-Host "::error::$line"
             } else {
               Write-Host $line
