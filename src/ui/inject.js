@@ -19,11 +19,8 @@
   // ---------------------------------------------------------------------------
   function sendIpc(payload) {
     try {
-      const raw = JSON.stringify(payload);
       if (window.ipc && typeof window.ipc.postMessage === "function") {
-        window.ipc.postMessage(raw);
-      } else if (window.__BuffCordAndroid && typeof window.__BuffCordAndroid.postMessage === "function") {
-        window.__BuffCordAndroid.postMessage(raw);
+        window.ipc.postMessage(JSON.stringify(payload));
       }
     } catch (_) {}
   }
@@ -294,16 +291,6 @@
       if (cid) prefetchChannelById(cid);
     },
     true
-  );
-
-  document.addEventListener(
-    "touchstart",
-    (e) => {
-      if (!isPluginOn("turbo_cache") || !capturedToken) return;
-      const cid = extractChannelIdFromEl(e.target);
-      if (cid) prefetchChannelById(cid);
-    },
-    { capture: true, passive: true }
   );
 
   // Wrap fetch BEFORE Discord loads
@@ -1464,67 +1451,6 @@
       visibility: hidden !important;
       contain: strict !important;
     }
-
-    /* Mobile / Android responsive layout (active ONLY on narrow screens < 768px) */
-    #bc-drawer-btn { display: none; }
-    @media (max-width: 767px) {
-      html.bc-mobile #bc-drawer-btn { display: inline-flex; }
-      html.bc-mobile #bc-top-left { left: 6px; gap: 2px; }
-      html.bc-mobile #bc-top-right { right: 8px; }
-      html.bc-mobile #bc-cur-name { max-width: 74px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-      /* Slide-out server + channel sidebar on phones so chat gets 100% screen width */
-      html.bc-mobile:not(.bc-drawer-open) nav[aria-label*="Servers"],
-      html.bc-mobile:not(.bc-drawer-open) [class*="content_"] > [class*="sidebar_"] {
-        display: none !important;
-      }
-      html.bc-mobile.bc-drawer-open [class*="chat_"],
-      html.bc-mobile.bc-drawer-open [class*="chatContent_"] {
-        display: none !important;
-      }
-      html.bc-mobile.bc-drawer-open [class*="content_"] > [class*="sidebar_"] {
-        flex: 1 1 auto !important;
-        width: auto !important;
-        max-width: none !important;
-      }
-      html.bc-mobile [class*="membersWrap_"] {
-        display: none !important;
-      }
-
-      /* Responsive BuffCord Settings Modal on narrow mobile viewports */
-      #buffcord-modal {
-        width: 96vw;
-        height: 90vh;
-        flex-direction: column;
-      }
-      .bc-sidebar {
-        width: 100%;
-        padding: 10px 10px 8px;
-        flex-direction: row;
-        align-items: center;
-        overflow-x: auto;
-        gap: 4px;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-      }
-      .bc-sidebar-cat,
-      .bc-sidebar-foot {
-        display: none;
-      }
-      .bc-tab {
-        white-space: nowrap;
-        padding: 6px 10px;
-        font-size: 13px;
-      }
-      .bc-content-head {
-        padding: 12px 16px 10px;
-      }
-      .bc-modal-body {
-        padding: 14px 16px 20px;
-      }
-      .bc-plugin-grid {
-        grid-template-columns: 1fr;
-      }
-    }
   `;
 
   // 100% feature-safe performance CSS (never hides or breaks profile cards, popouts, or Quests!)
@@ -1674,25 +1600,18 @@
     const el = document.getElementById("bc-ram-pill");
     if (!el) return;
     el.textContent = totalMb + " MB";
-    const engineLabel = window.__BUFFCORD_ANDROID__ ? "WebView" : "WebView2";
     el.title =
       "Total RAM: " +
       totalMb +
       " MB (Host: " +
       hostMb +
-      " MB, " +
-      engineLabel +
-      ": " +
+      " MB, WebView2: " +
       wvMb +
       " MB across " +
       procs +
-      " process" +
-      (procs === 1 ? "" : "es") +
-      ")";
+      " processes)";
   }
 
-  const SVG_MENU =
-    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 6H20M4 12H20M4 18H20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
   const SVG_CHEVRON =
     '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 9L12 15L18 9" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SVG_POWER =
@@ -1708,25 +1627,13 @@
   const SVG_USERS =
     '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M16 21V19C16 16.8 14.2 15 12 15H6C3.8 15 2 16.8 2 19V21M9 11A4 4 0 1 0 9 3A4 4 0 0 0 9 11ZM22 21V19C22 17.1 20.7 15.5 19 15.1M16 3.1A4 4 0 0 1 16 10.9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
-  function syncMobileMode() {
-    const mobile = !!window.__BUFFCORD_ANDROID__ || window.innerWidth < 768;
-    document.documentElement.classList.toggle("bc-mobile", mobile);
-    if (!mobile) {
-      document.documentElement.classList.remove("bc-drawer-open");
-    }
-  }
-
   function mountBuffCordChrome() {
     if (!document.body) return;
     if (document.getElementById("bc-top-left")) return;
-    syncMobileMode();
 
     const topLeft = document.createElement("div");
     topLeft.id = "bc-top-left";
     topLeft.innerHTML = `
-      <button class="bc-nav-icon-btn" id="bc-drawer-btn" title="Toggle channels & servers">
-        ${SVG_MENU}
-      </button>
       <button class="bc-nav-btn" id="bc-acc-trigger" title="Switch or add Discord accounts">
         <span class="bc-avatar-mini" id="bc-cur-avatar">?</span>
         <span id="bc-cur-name">Accounts</span>
@@ -1765,7 +1672,7 @@
           <button class="bc-tab" data-tab="quickcss">QuickCSS</button>
           <button class="bc-tab" data-tab="about">About</button>
           <div class="bc-sidebar-foot">
-            <div>BuffCord v<span id="bc-ver-label">2.2.0</span></div>
+            <div>BuffCord v<span id="bc-ver-label">2.1.0</span></div>
             <div>Made by Buffer</div>
           </div>
         </div>
@@ -1782,57 +1689,6 @@
       </div>
     `;
     document.body.appendChild(backdrop);
-
-    document.getElementById("bc-drawer-btn").addEventListener("click", (e) => {
-      e.stopPropagation();
-      document.documentElement.classList.toggle("bc-drawer-open");
-    });
-
-    // Auto-close mobile sidebar drawer when a channel or DM link is tapped
-    document.addEventListener(
-      "click",
-      (e) => {
-        if (!document.documentElement.classList.contains("bc-drawer-open")) return;
-        const ch = e.target && e.target.closest ? e.target.closest('a[href^="/channels/"]') : null;
-        if (ch) {
-          document.documentElement.classList.remove("bc-drawer-open");
-        }
-      },
-      true
-    );
-
-    // Swipe right from left edge to open sidebar drawer, swipe left to close on mobile
-    let swipeStartX = null;
-    let swipeStartY = null;
-    document.addEventListener(
-      "touchstart",
-      (e) => {
-        if (!document.documentElement.classList.contains("bc-mobile") || e.touches.length !== 1) return;
-        swipeStartX = e.touches[0].clientX;
-        swipeStartY = e.touches[0].clientY;
-      },
-      { passive: true }
-    );
-    document.addEventListener(
-      "touchend",
-      (e) => {
-        if (swipeStartX === null || e.changedTouches.length !== 1) return;
-        const dx = e.changedTouches[0].clientX - swipeStartX;
-        const dy = Math.abs(e.changedTouches[0].clientY - swipeStartY);
-        if (dy < 60) {
-          if (swipeStartX < 36 && dx > 60) {
-            document.documentElement.classList.add("bc-drawer-open");
-          } else if (dx < -60 && document.documentElement.classList.contains("bc-drawer-open")) {
-            document.documentElement.classList.remove("bc-drawer-open");
-          }
-        }
-        swipeStartX = null;
-        swipeStartY = null;
-      },
-      { passive: true }
-    );
-
-    window.addEventListener("resize", syncMobileMode);
 
     document.getElementById("bc-acc-trigger").addEventListener("click", (e) => {
       e.stopPropagation();
@@ -2240,35 +2096,15 @@
     }
 
     const r = state.ram || { total_mb: 0, host_mb: 0, webview_mb: 0, process_count: 1 };
-    const platformName = window.__BUFFCORD_ANDROID__ ? "Android" : "Windows";
     body.innerHTML = `
       <div style="line-height:1.65;font-size:13px;color:#dbdee1;">
-        <div style="font-size:16px;font-weight:700;color:#f2f3f5;margin-bottom:8px;">BuffCord v${esc(state.version)} (${platformName}) by Buffer</div>
-        <p>Pure-Rust Discord client built for ultra-fast channel loading, low memory usage, and instant Game Mode suspend/resume across Windows and Android.</p>
-        <p style="margin-top:8px;color:#b5bac1;">Current total footprint: <strong>${r.total_mb} MB</strong> (Host: ${r.host_mb} MB, WebView: ${r.webview_mb} MB across ${r.process_count} process${r.process_count === 1 ? "" : "es"}).</p>
+        <div style="font-size:16px;font-weight:700;color:#f2f3f5;margin-bottom:8px;">BuffCord v${esc(state.version)} by Buffer</div>
+        <p>Pure-Rust Windows Discord client built for ultra-fast channel loading, low memory usage, and instant Game Mode suspend/resume.</p>
+        <p style="margin-top:8px;color:#b5bac1;">Current total footprint: <strong>${r.total_mb} MB</strong> (Host: ${r.host_mb} MB, WebView2: ${r.webview_mb} MB across ${r.process_count} processes).</p>
         <p style="margin-top:8px;color:#b5bac1;">Inspired by <a href="https://github.com/Vendicated/Vencord" target="_blank" style="color:#00a8fc;text-decoration:none;">Vencord</a>.</p>
       </div>
     `;
   }
-
-  // Android hardware / gesture Back button handler
-  window.__buffcordHandleBack = function () {
-    const backdrop = document.getElementById("buffcord-modal-backdrop");
-    if (backdrop && backdrop.classList.contains("open")) {
-      backdrop.classList.remove("open");
-      return "handled";
-    }
-    const menu = document.getElementById("buffcord-acc-menu");
-    if (menu && menu.classList.contains("open")) {
-      menu.classList.remove("open");
-      return "handled";
-    }
-    if (document.documentElement.classList.contains("bc-drawer-open")) {
-      document.documentElement.classList.remove("bc-drawer-open");
-      return "handled";
-    }
-    return "unhandled";
-  };
 
   // ---------------------------------------------------------------------------
   // 9. Rust -> JS Callbacks (Instant Suspend / Instant Resume / Live RAM)

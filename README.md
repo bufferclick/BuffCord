@@ -1,69 +1,69 @@
-# BuffCord (`BC.exe` & `BC.apk`)
+# BuffCord
 
-**Made by Buffer** — An ultra-fast, lightweight pure-Rust Discord client for **Windows** and **Android**, inspired by [Vencord](https://github.com/Vendicated/Vencord).
+**Ultra-fast, lightweight Discord alternative for Windows — made by Buffer, written in Rust, inspired by [Vencord](https://github.com/Vendicated/Vencord).**
 
-## Downloads
+BuffCord keeps every single Discord feature intact (including Quests, Profile Cards, Emojis, Edit Profile, Video Calling, and Screen Sharing) while running significantly faster and freeing RAM, CPU, and GPU automatically whenever you switch to a game.
 
-Every release publishes both the Windows portable executable (**`BC.exe`**) and the signed universal Android APK (**`BC.apk`**) on the exact same GitHub Release page:
-
-- **Latest Release (Windows `BC.exe` & Android `BC.apk`)**: [GitHub Releases](https://github.com/bufferclick/BuffCord/releases/latest)
+---
 
 ## Key Features
 
-- **Shared Pure-Rust Core (Windows & Android)**:
-  - Windows runs a native Rust host (`BC.exe`) paired with Microsoft Edge WebView2 (~1.3 MB portable binary, zero Electron bloat).
-  - Android compiles the exact same Rust core into `libbuffcord.so` (`arm64-v8a` + `armeabi-v7a`) over JNI inside a thin zero-Gradle Android shell (`BC.apk`).
-- **Native Discord UI (Zero Emojis)**:
-  - Preserves Discord's exact native interface, profile cards, Quests, Avatar Decorations, Edit Profile, and emojis without layout shifts.
-  - On Android phones, automatically enables a responsive mobile layout with a slide-out server/channel drawer (top-left menu icon or left-edge swipe) and hardware Back button integration.
-- **~0.01s Speed Engine (`TurboChannelCache`)**:
-  - Prefetches channels on hover / `pointerdown` (Windows) and `touchstart` (Android) and serves stale-while-revalidate channel messages & user profiles in sub-millisecond time across both `fetch` and `XMLHttpRequest`.
-- **Instant ~0.01s Game Mode Strip & Resume**:
-  - Switching away to a game or another app suspends the WebView (`ICoreWebView2_3::TrySuspend` + process-tree working-set trim on Windows; `WebView.onPause`/`pauseTimers` + `PingDaemonService` on Android) and hands off to BuffCord's pure-Rust async **Discord Gateway v10 Ping Daemon**.
-  - Alerts on DMs, @mentions, reply pings, and role mentions using the **default Discord ping sound** (`message1` WAV capture + authentic fallback synthesis) and native OS notifications.
-  - Returning restores Discord instantaneously with zero page reload and jumps straight to the pinged channel.
-  - **Call-Safe Mode**: Detects active voice, video, and screen-share calls automatically and keeps WebRTC alive in the background without dropping your call.
-- **Live Real RAM Readout**:
-  - Displays live total memory consumption every 2 seconds (`BC.exe` + all child `msedgewebview2.exe` processes on Windows; real Linux PSS + `/proc/self/status` `VmRSS` on Android).
-- **Multi-Account Switcher**:
-  - Log in with Discord, add multiple accounts, and switch seamlessly between them on both Windows (isolated DPAPI-encrypted WebView2 profiles) and Android (sandboxed Rust token vault).
-- **13 Built-In Vencord-Inspired Plugins**:
-  - `TurboChannelCache`, `WebScreenShareFixes`, `NoTrack` (strict telemetry-only blocking — never breaks Quests), `CallTimer`, `MessageLoggerLite`, `NoReplyMention`, `ShowHiddenControls`, `CompactChat`, `HideBlockedMessages`, `QuickCSS`, and more.
+- **100% Pure Rust Windows Host (`BC.exe`)**: No Electron, no bundled Node.js, no 150 MB Chromium copy. Ships as a tiny portable standalone executable (`BC.exe`) built automatically via GitHub Actions Releases.
+- **Native Discord UI (Zero Emojis)**: Integrates directly into Discord's native top bar and Discord User Settings design language without shifting `#app-mount` or breaking profile cards and popouts.
+- **0.01s Instant Game Mode Suspend & Resume**:
+  - When you switch to a game or another window, BuffCord pauses media, hides the WebView2 compositor (`0% GPU`), switches WebView2 to `MemoryUsageLevel::Low`, suspends rendering via `ICoreWebView2_3::TrySuspend` (`0% CPU`), trims physical RAM across `BC.exe` and every child WebView2 process via Win32 `K32EmptyWorkingSet`, and runs a tiny pure-Rust **Discord Gateway v10 Ping Daemon**.
+  - When someone pings you while stripped, BuffCord plays the **default Discord ping sound** (captured from Discord's official `message1` asset with a pure-Rust Discord-style fallback) and shows a native Windows Toast notification.
+  - Switch back to BuffCord and `ICoreWebView2_3::Resume()` brings everything back in **~0.01 seconds** with zero reload (jumping straight to any pinged channel via Discord's in-page router). Optional Deep Destroy mode is also available in Settings.
+- **0.01s TurboChannelCache**:
+  - Speculatively prefetches channels on hover/pointer-down and serves cached channel messages and user profiles in sub-millisecond time across both `fetch` and `XMLHttpRequest`, with automatic write invalidation.
+- **Real Live Total RAM Counter**:
+  - Measures true combined memory across `BC.exe` and every child `msedgewebview2.exe` process in BuffCord's process tree and updates live every 2 seconds.
+- **Every Discord Feature Preserved**:
+  - Keeps Quests, Profile Cards, Avatar Decorations, Profile Effects, Emojis, Edit Profile, DMs, Servers, Threads, Voice, **Video Calling**, and **Screen Sharing** (with Vencord-inspired **WebScreenShareFixes** and **Call-Safe Mode**).
+- **Login with Discord + Multi-Account Switcher**:
+  - Isolated WebView2 profiles per account with Windows **DPAPI**-encrypted local session tokens and 1-click account switching.
+- **13 Built-in Vencord-Inspired Plugins (`Ctrl+Shift+B`)**:
+  - `TurboChannelCache`, `NoTrack` (strict telemetry-only, keeps Quests working), `GameModeHibernate`, `WebScreenShareFixes`, `MemorySaver`, `CallTimer`, `ClearURLs`, `FavEmojiFirst`, `HideNitroUpsells` (opt-in), `NoReplyMention`, `SilentTyping`, `CompactMode`, and `QuickCSS`.
+
+---
+
+## Download (`BC.exe`)
+
+Grab the latest compiled **`BC.exe`** directly from [**GitHub Releases**](../../releases/latest).
+
+> **Requirements:** Windows 10 or Windows 11 (uses Windows' built-in Microsoft Edge WebView2 Runtime).
+
+---
+
+## Building from Source (Windows)
+
+```powershell
+cargo build --release --bin BC
+# Output: target\release\BC.exe
+```
+
+Run tests:
+
+```powershell
+cargo test
+```
+
+---
 
 ## Architecture
 
-```
-src/
-├── lib.rs          # Shared pure-Rust BuffCord core (cdylib for Android + rlib for Windows)
-├── main.rs         # Windows native host (BC.exe: tao + wry WebView2 + Win32)
-├── android.rs      # Android JNI bridge (libbuffcord.so: Tokio + rustls Gateway + IPC)
-├── accounts.rs     # Multi-account profile & token store
-├── config.rs       # Persistent JSON settings & Game Mode config
-├── crypto.rs       # DPAPI (Windows) / app-private sandbox token encryption
-├── gateway.rs      # Pure-Rust Discord Gateway v10 background ping daemon
-├── ipc.rs          # Shared typed JS <-> Rust IPC protocol
-├── memory.rs       # Windows process-tree RAM & Android /proc/self/status telemetry
-├── notify.rs       # Official Discord message1 WAV cache + fallback synthesis + Win32 Toasts
-├── plugins.rs      # Built-in Vencord-inspired plugin catalog
-├── icon.rs         # Programmatic vector shield & lightning icon renderer
-└── ui/
-    ├── mod.rs      # Embedded UI assets & custom protocol handler
-    ├── welcome.html# Discord-native multi-account login launcher
-    └── inject.js   # TurboChannelCache, Vencord plugins, mobile drawer & native controls
+| Module | Responsibility |
+| --- | --- |
+| `src/main.rs` | Single-instance Windows app, `tao` window + `tray-icon`, live RAM ticker, Instant Suspend/Resume (`ICoreWebView2_3::TrySuspend` / `Resume`) |
+| `src/gateway.rs` | Pure-Rust async Discord Gateway v10 WebSocket ping daemon |
+| `src/accounts.rs` | Multi-account vault & per-account isolated WebView2 profile folders |
+| `src/crypto.rs` | Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`) session token encryption |
+| `src/memory.rs` | Process-tree total RAM measurement (`CreateToolhelp32Snapshot` + `PROCESS_MEMORY_COUNTERS_EX`), full-tree `K32EmptyWorkingSet`, native dialog ownership guard |
+| `src/notify.rs` | Cached official default Discord `message1` WAV playback (`PlaySoundW`) + pure-Rust marimba fallback + Windows Toast (`HKCU` AUMID) |
+| `src/plugins.rs` | Vencord-inspired modular plugin registry (13 built-in plugins) |
+| `src/ui/inject.js` | Native Discord UI controls, Discord-styled Settings modal, TurboChannelCache (hover prefetch + SWR), NoTrack, WebScreenShareFixes, official ping capture |
+| `src/ui/welcome.html` | Discord-styled `buffcord://localhost/login` Multi-Account Launcher |
 
-android/
-├── AndroidManifest.xml
-├── build_apk.sh    # Zero-Gradle pure Android SDK packager (aapt2 + javac + d8 + zipalign + apksigner)
-├── res/            # Dark Discord theme & adaptive vector launcher/notification icons
-└── src/dev/buffer/buffcord/
-    ├── MainActivity.java       # Thin WebView + WebRTC permissions + file picker + Game Mode host
-    ├── NativeBridge.java       # JNI declarations, MediaPlayer ping WAV & Notification channels
-    └── PingDaemonService.java  # Foreground service for Game Mode Strip & Call-Safe Mode
-```
+---
 
-## Building
-
-GitHub Actions automatically tests, lints (`clippy -D warnings`), builds, signs, and publishes both **`BC.exe`** and **`BC.apk`** on every merge to `main`.
-
-- **Windows**: `cargo build --release --bin BC`
-- **Android**: Cross-compile `libbuffcord.so` for `aarch64-linux-android` & `armv7-linux-androideabi`, then package with `bash android/build_apk.sh`.
+Made by **Buffer**. Inspired by [Vendicated/Vencord](https://github.com/Vendicated/Vencord).
