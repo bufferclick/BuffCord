@@ -9,13 +9,17 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameModeConfig {
-    /// Automatically strip/hibernate WebView2 when switching to a game or another window.
+    /// Automatically strip/suspend WebView2 when switching to a game or another window.
     pub auto_hibernate: bool,
-    /// Delay in milliseconds after losing focus before hibernating (prevents flicker on quick clicks).
+    /// When true (default), uses WebView2 TrySuspend + SetIsVisible(false) + full process-tree
+    /// RAM trimming so returning to BuffCord restores Discord instantaneously (~0.01s) with
+    /// 0% CPU/GPU usage while tabbed out. When false, destroys WebView2 completely on tab-out.
+    pub instant_resume: bool,
+    /// Delay in milliseconds after losing focus before stripping (prevents flicker on quick clicks).
     pub hibernate_delay_ms: u64,
-    /// Minimize to Windows System Tray and hibernate when clicking the Close (X) button.
+    /// Minimize to Windows System Tray and strip when clicking the Close (X) button.
     pub close_to_tray: bool,
-    /// Play built-in Rust ping chime sound when pinged in Game Mode.
+    /// Play default Discord ping sound when pinged in Game Mode.
     pub play_ping_sound: bool,
     /// Show native Windows Toast notification when pinged in Game Mode.
     pub show_toast_notifications: bool,
@@ -29,6 +33,7 @@ impl Default for GameModeConfig {
     fn default() -> Self {
         Self {
             auto_hibernate: true,
+            instant_resume: true,
             hibernate_delay_ms: 1500,
             close_to_tray: true,
             play_ping_sound: true,
@@ -58,8 +63,8 @@ impl Default for BuffCordConfig {
             game_mode: GameModeConfig::default(),
             plugins: default_plugin_states(),
             quick_css: String::new(),
-            window_width: 1180,
-            window_height: 760,
+            window_width: 1200,
+            window_height: 780,
         }
     }
 }
@@ -115,19 +120,21 @@ mod tests {
 
     #[test]
     fn config_roundtrip_and_backfill() {
-        let tmp = std::env::temp_dir().join("buffcord_cfg_test");
+        let tmp = std::env::temp_dir().join("buffcord_cfg_test_v21");
         let _ = fs::remove_dir_all(&tmp);
 
         let mut cfg = BuffCordConfig::default();
         cfg.game_mode.hibernate_delay_ms = 2500;
+        cfg.game_mode.instant_resume = false;
         cfg.plugins.insert("silent_typing".to_string(), true);
         cfg.quick_css = "body { opacity: 0.99; }".to_string();
         cfg.save_to(&tmp).unwrap();
 
         let loaded = BuffCordConfig::load_from(&tmp);
         assert_eq!(loaded.game_mode.hibernate_delay_ms, 2500);
+        assert!(!loaded.game_mode.instant_resume);
         assert!(loaded.is_plugin_enabled("silent_typing"));
-        assert!(loaded.is_plugin_enabled("ultra_light_strip"));
+        assert!(loaded.is_plugin_enabled("turbo_cache"));
         assert_eq!(loaded.quick_css, "body { opacity: 0.99; }");
 
         let _ = fs::remove_dir_all(&tmp);

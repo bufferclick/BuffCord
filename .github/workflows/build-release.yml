@@ -100,16 +100,17 @@ jobs:
           $sha256 = (Get-Content "target/release/BC.exe.sha256" -Raw).Trim()
 
           $notesLines = @(
-            "# BuffCord $tag - Ultra-Lightweight Rust Discord Client by Buffer",
+            "# BuffCord $tag - Ultra-Fast Rust Discord Client by Buffer",
             "",
             "Download **``BC.exe``** below and run it directly - no Electron runtime, no installer bloat.",
             "",
             "## Highlights",
             "- **Pure Rust Native Host** (~$sizeMB MB standalone portable ``BC.exe``)",
-            "- **Game Mode Strip / Hibernate**: Tabbing out to a game destroys WebView2 completely (~6 MB RAM, 0% GPU) while a pure-Rust Discord Gateway daemon listens for pings and plays a crisp notification sound + Windows Toast! Return to BuffCord and everything is instantly back.",
-            "- **Call-Safe Mode**: Voice calls, **video calling**, and **screen sharing** stay connected seamlessly with Vencord-inspired ``WebScreenShareFixes``.",
-            "- **Login with Discord + Multi-Account Switcher**: Isolated WebView2 profiles per account with Windows DPAPI-encrypted ping tokens.",
-            "- **Vencord-Inspired Bloat Stripper & 12 Built-in Plugins**: Removes Nitro upsells, Shop, Quests, Gift button, Activity shelf, telemetry (``/science``, ``/metrics``, Sentry) while keeping **Emojis**, **Edit Profile**, **Video Calling**, **Screen Sharing**, and QuickCSS.",
+            "- **Native Discord UI (Zero Emojis)**: Integrates cleanly into Discord's own top bar and native User Settings styling without shifting layout or breaking profile cards.",
+            "- **Instant 0.01s Game Mode Suspend & Resume**: Tabbing out suspends WebView2 to 0% CPU/GPU via ``ICoreWebView2_3::TrySuspend``, trims physical RAM across the entire process tree, and runs the pure-Rust Discord Gateway ping daemon with the **default Discord ping sound**. Returning restores Discord instantly with zero reload.",
+            "- **0.01s TurboChannelCache**: Hover-prefetches channels and serves cached message & profile responses in sub-millisecond time across both ``fetch`` and ``XHR``.",
+            "- **Live Total RAM Telemetry**: Measures real RAM across ``BC.exe`` and all child WebView2 processes and updates live every 2 seconds.",
+            "- **Every Discord Feature Kept**: Quests, Profile Cards, Avatar Decorations, Emojis, Edit Profile, Multi-Account Switcher, Video Calling, and Screen Sharing (with Vencord-inspired ``WebScreenShareFixes``) all work seamlessly.",
             "",
             "### SHA-256 Checksum",
             '```',

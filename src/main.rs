@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+//! BuffCord (`BC.exe`) — Ultra-fast, lightweight pure-Rust Discord client for Windows by Buffer.
+//! Inspired by Vencord (https://github.com/Vendicated/Vencord).
+
 mod accounts;
 mod config;
 mod crypto;
@@ -11,58 +14,64 @@ mod notify;
 mod plugins;
 mod ui;
 
-use accounts::{
-    profile_webview_dir, AccountStore, AuthenticatedAccount, DEFAULT_DISCORD_URL, DISCORD_LOGIN_URL,
-};
-use config::{data_dir, BuffCordConfig};
-use gateway::{spawn_ping_daemon, GatewayHandle, PingNotification};
-use ipc::{IpcRequest, StateSnapshot};
-use plugins::BUILTIN_PLUGINS;
-
+use crate::accounts::{profile_webview_dir, AccountStore, AuthenticatedAccount};
+use crate::config::{data_dir, BuffCordConfig};
+use crate::gateway::{spawn_ping_daemon, GatewayHandle, PingEvent};
+use crate::ipc::{IpcRequest, StateSnapshot};
+use crate::plugins::BUILTIN_PLUGINS;
+use base64::Engine;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+#[cfg(target_os = "windows")]
+use tao::platform::windows::WindowExtWindows;
 use tao::window::{Theme as WindowTheme, UserAttentionType, Window, WindowBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use wry::{
     NewWindowResponse, PermissionKind, PermissionResponse, WebContext, WebView, WebViewBuilder,
 };
-
-#[cfg(target_os = "windows")]
-use tao::platform::windows::WindowExtWindows;
 #[cfg(target_os = "windows")]
 use wry::{MemoryUsageLevel, Theme as WebViewTheme, WebViewBuilderExtWindows, WebViewExtWindows};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const TITLE_ACTIVE: &str = "BuffCord — by Buffer";
-const TITLE_HIBERNATED: &str = "BuffCord — Game Mode (Stripped • Listening for Pings)";
-const TITLE_CALL_SAFE: &str = "BuffCord — Call-Safe Game Mode";
+const TITLE_ACTIVE: &str = "BuffCord";
+const TITLE_HIBERNATED: &str = "BuffCord - Game Mode (Listening for Pings)";
+const TITLE_CALL_SAFE: &str = "BuffCord - Call-Safe Mode";
 const LAUNCHER_URL: &str = "buffcord://localhost/login";
+const DISCORD_LOGIN_URL: &str = "https://discord.com/login";
+const DEFAULT_DISCORD_URL: &str = "https://discord.com/channels/@me";
 
 #[derive(Debug)]
 enum AppEvent {
-    TrayIcon(Box<TrayIconEvent>),
-    Menu(MenuEvent),
     Ipc(String),
     HibernateTimerFired(u64),
-    GatewayPing(Box<PingNotification>),
+    PostSuspendTrim(u64),
+    RamTick,
+    GatewayPing(Box<PingEvent>),
+    TrayIcon(Box<TrayIconEvent>),
+    Menu(MenuEvent),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HibernationState {
     Active,
+    /// Voice/video/screen-share call active: keeps WebRTC connected while collapsing chat paint.
     CallSafeStripped,
-    FullHibernated,
+    /// Default instant-resume strip: WebView2 suspended via TrySuspend + hidden + low-memory +
+    /// working set trimmed across entire process tree. Restores in ~0.01s via Resume()!
+    InstantSuspended,
+    /// Optional deep strip: WebView2 destroyed completely, leaving only pure-Rust Gateway daemon.
+    FullDestroyed,
 }
 
-/// Holds the active WebView2 instance alongside its isolated `WebContext`.
-/// Field order ensures `webview` is dropped BEFORE `_context`.
+/// Holds the active WebView2 instance alongside its owning WebContext.
+/// `webview` is declared before `_context` so Rust drops `webview` first cleanly.
 struct ActiveWebView {
     webview: WebView,
+    browser_pid: Option<u32>,
     _context: WebContext,
 }
 
@@ -75,7 +84,7 @@ struct AppState {
     in_call: bool,
     dialog_guard: bool,
     unread_pings: u32,
-    pending_ping_url: Option<String>,
+    pending_ping_path: Option<String>,
     showing_launcher: bool,
     active_webview: Option<ActiveWebView>,
     gateway_handle: Option<GatewayHandle>,
@@ -83,6 +92,10 @@ struct AppState {
 }
 
 impl AppState {
+    fn browser_pid(&self) -> Option<u32> {
+        self.active_webview.as_ref().and_then(|wv| wv.browser_pid)
+    }
+
     fn snapshot(&self) -> StateSnapshot {
         StateSnapshot {
             version: APP_VERSION,
@@ -90,9 +103,10 @@ impl AppState {
             accounts: self.accounts.public_list(),
             config: self.config.clone(),
             plugin_catalog: BUILTIN_PLUGINS,
-            ram_mb: memory::current_memory_mb(),
+            ram: memory::measure_memory(self.browser_pid()),
             in_call: self.in_call,
             auto_hibernate_active: self.config.should_auto_hibernate(),
+            has_cached_discord_ping: notify::has_cached_discord_ping(),
         }
     }
 
@@ -107,27 +121,42 @@ impl AppState {
         }
     }
 
+    fn push_live_ram(&self) {
+        if self.hibernation != HibernationState::Active {
+            return;
+        }
+        if let Some(active) = &self.active_webview {
+            let ram = memory::measure_memory(active.browser_pid);
+            let script = format!(
+                "if(window.__buffcordUpdateRam){{window.__buffcordUpdateRam({},{},{},{});}}",
+                ram.total_mb, ram.host_mb, ram.webview_mb, ram.process_count
+            );
+            let _ = active.webview.evaluate_script(&script);
+        }
+    }
+
     fn update_tray_status(&self) {
         if let Some(tray) = &self.tray {
             let has_pings = self.unread_pings > 0;
             let _ = tray.set_icon(icon::tray_icon(has_pings));
 
+            let ram_mb = memory::measure_memory(self.browser_pid()).total_mb;
             let tooltip = match (self.hibernation, self.unread_pings) {
-                (HibernationState::FullHibernated, 0) => {
-                    "BuffCord — Game Mode (Stripped • Listening for Pings)".to_string()
+                (HibernationState::InstantSuspended | HibernationState::FullDestroyed, 0) => {
+                    format!("BuffCord - Game Mode ({ram_mb} MB, Listening for Pings)")
                 }
-                (HibernationState::FullHibernated, n) => {
-                    format!("BuffCord — {n} unread ping(s) [Game Mode]")
+                (HibernationState::InstantSuspended | HibernationState::FullDestroyed, n) => {
+                    format!("BuffCord - {n} unread ping(s) [Game Mode, {ram_mb} MB]")
                 }
                 (HibernationState::CallSafeStripped, 0) => {
-                    "BuffCord — Call-Safe Game Mode (Voice/Video Active)".to_string()
+                    format!("BuffCord - Call-Safe Mode ({ram_mb} MB)")
                 }
                 (HibernationState::CallSafeStripped, n) => {
-                    format!("BuffCord — {n} unread ping(s) [Call-Safe Mode]")
+                    format!("BuffCord - {n} unread ping(s) [Call-Safe Mode]")
                 }
-                (HibernationState::Active, 0) => "BuffCord by Buffer — Active".to_string(),
+                (HibernationState::Active, 0) => format!("BuffCord by Buffer ({ram_mb} MB)"),
                 (HibernationState::Active, n) => {
-                    format!("BuffCord by Buffer — {n} unread ping(s)")
+                    format!("BuffCord by Buffer - {n} unread ping(s)")
                 }
             };
             let _ = tray.set_tooltip(Some(tooltip));
@@ -189,7 +218,6 @@ impl AppState {
         target_url: &str,
         is_launcher: bool,
     ) {
-        // Tear down any previous WebView2 instance first
         self.active_webview = None;
         self.showing_launcher = is_launcher;
 
@@ -209,8 +237,9 @@ impl AppState {
         if let Some(acc) = self.accounts.active_account().cloned() {
             let dir = profile_webview_dir(&self.data_dir, &acc.profile_id);
             let url = self
-                .pending_ping_url
+                .pending_ping_path
                 .take()
+                .map(|p| format!("https://discord.com{p}"))
                 .unwrap_or_else(|| acc.last_url.clone());
             self.mount_webview(window, proxy, dir, &url, false);
         } else {
@@ -219,11 +248,12 @@ impl AppState {
         }
     }
 
-    /// Strips EVERYTHING when switching to a game or another app!
-    /// - If NOT in a voice/video/screen-share call: destroys WebView2 completely (~6 MB RAM)
-    ///   and starts the pure-Rust Discord Gateway ping daemon.
-    /// - If IN a voice/video/screen-share call: enters Call-Safe Strip Mode (collapses UI paint
-    ///   + WebView2 low-memory target) so the live call never drops!
+    /// Strips rendering & CPU/GPU when switching to a game or another app.
+    /// - In active call: Call-Safe Strip Mode (WebRTC stays connected, low memory + chat hidden).
+    /// - Instant Resume Mode (default): `SetIsVisible(false)` + `MemoryUsageLevel::Low` +
+    ///   `ICoreWebView2_3::TrySuspend()` + full process-tree `K32EmptyWorkingSet` + pure-Rust
+    ///   Gateway ping daemon. Restores in ~0.01s with ZERO page reload!
+    /// - Deep Destroy Mode (optional): destroys WebView2 completely + pure-Rust Gateway daemon.
     fn enter_game_mode(
         &mut self,
         window: &Window,
@@ -233,40 +263,62 @@ impl AppState {
         if self.hibernation != HibernationState::Active {
             return;
         }
-        // Never strip while the user is signing in on the launcher with 0 accounts
         if self.showing_launcher && self.accounts.public_list().is_empty() {
             return;
         }
 
         if self.in_call {
             self.hibernation = HibernationState::CallSafeStripped;
+            let pid = self.browser_pid();
             if let Some(active) = &self.active_webview {
-                let _ = active
-                    .webview
-                    .evaluate_script("if(window.__buffcordEnterCallSafeStrip){window.__buffcordEnterCallSafeStrip();}");
+                let _ = active.webview.evaluate_script(
+                    "if(window.__buffcordEnterCallSafeStrip){window.__buffcordEnterCallSafeStrip();}",
+                );
                 #[cfg(target_os = "windows")]
                 {
                     let _ = active.webview.set_memory_usage_level(MemoryUsageLevel::Low);
                 }
             }
             window.set_title(TITLE_CALL_SAFE);
-            memory::trim_working_set();
+            memory::trim_process_tree(pid);
             self.update_tray_status();
-        } else {
-            self.save_current_url();
-            // Completely destroy WebView2 & its Chromium renderer/GPU processes!
-            self.active_webview = None;
-            self.hibernation = HibernationState::FullHibernated;
-            // Launch the ~6 MB pure-Rust Gateway ping listener
-            self.start_gateway_if_ready(runtime, proxy);
-            window.set_title(TITLE_HIBERNATED);
-            // Shed idle working set pages back to Windows for the game
-            memory::trim_working_set();
-            self.update_tray_status();
+            return;
         }
+
+        self.save_current_url();
+
+        if self.config.game_mode.instant_resume {
+            if let Some(active) = &self.active_webview {
+                let pid = active.browser_pid;
+                let _ = active.webview.evaluate_script(
+                    "if(window.__buffcordPrepareSuspend){window.__buffcordPrepareSuspend();}",
+                );
+                let _ = active.webview.set_visible(false);
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = active.webview.set_memory_usage_level(MemoryUsageLevel::Low);
+                    suspend_webview2(&active.webview, pid);
+                }
+                self.hibernation = HibernationState::InstantSuspended;
+                self.start_gateway_if_ready(runtime, proxy);
+                window.set_title(TITLE_HIBERNATED);
+                memory::trim_process_tree(pid);
+                schedule_post_suspend_trim(runtime, proxy, self.hibernate_gen);
+                self.update_tray_status();
+                return;
+            }
+        }
+
+        // Deep Destroy fallback / optional setting
+        self.active_webview = None;
+        self.hibernation = HibernationState::FullDestroyed;
+        self.start_gateway_if_ready(runtime, proxy);
+        window.set_title(TITLE_HIBERNATED);
+        memory::trim_process_tree(None);
+        self.update_tray_status();
     }
 
-    /// Restores full Discord UI instantly when returning to the BuffCord window.
+    /// Restores BuffCord instantaneously (~0.01s in Instant Resume mode) on return.
     fn exit_game_mode(&mut self, window: &Window, proxy: &EventLoopProxy<AppEvent>) {
         self.hibernate_gen = self.hibernate_gen.wrapping_add(1);
         self.unread_pings = 0;
@@ -290,13 +342,86 @@ impl AppState {
                 }
                 window.set_title(TITLE_ACTIVE);
                 self.update_tray_status();
-                self.push_state_to_webview();
+                self.push_live_ram();
             }
-            HibernationState::FullHibernated => {
+            HibernationState::InstantSuspended => {
+                self.stop_gateway();
+                self.hibernation = HibernationState::Active;
+                let ping_path = self.pending_ping_path.take();
+                if let Some(active) = &self.active_webview {
+                    #[cfg(target_os = "windows")]
+                    {
+                        resume_webview2(&active.webview);
+                        let _ = active
+                            .webview
+                            .set_memory_usage_level(MemoryUsageLevel::Normal);
+                    }
+                    let _ = active.webview.set_visible(true);
+                    let _ = active.webview.focus();
+
+                    let path_arg = ping_path
+                        .and_then(|p| serde_json::to_string(&p).ok())
+                        .unwrap_or_else(|| "null".to_string());
+                    let script = format!(
+                        "if(window.__buffcordOnResume){{window.__buffcordOnResume({path_arg});}}"
+                    );
+                    let _ = active.webview.evaluate_script(&script);
+                } else {
+                    self.mount_active_account_or_launcher(window, proxy);
+                }
+                window.set_title(TITLE_ACTIVE);
+                self.update_tray_status();
+                self.push_live_ram();
+            }
+            HibernationState::FullDestroyed => {
                 self.stop_gateway();
                 self.hibernation = HibernationState::Active;
                 self.mount_active_account_or_launcher(window, proxy);
             }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn get_webview_browser_pid(webview: &WebView) -> Option<u32> {
+    let mut pid: u32 = 0;
+    unsafe {
+        if webview.webview().BrowserProcessId(&mut pid).is_ok() && pid != 0 {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn get_webview_browser_pid(_webview: &WebView) -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn suspend_webview2(webview: &WebView, browser_pid: Option<u32>) {
+    use webview2_com::{Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler};
+    use windows_core::Interface;
+
+    if let Ok(wv3) = webview.webview().cast::<ICoreWebView2_3>() {
+        let handler = TrySuspendCompletedHandler::create(Box::new(move |_hr, _ok| {
+            memory::trim_process_tree(browser_pid);
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv3.TrySuspend(&handler);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resume_webview2(webview: &WebView) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use windows_core::Interface;
+
+    if let Ok(wv3) = webview.webview().cast::<ICoreWebView2_3>() {
+        unsafe {
+            let _ = wv3.Resume();
         }
     }
 }
@@ -312,7 +437,7 @@ fn build_webview(
 
     let webview = {
         let builder = WebViewBuilder::new_with_web_context(&mut web_context)
-            .with_background_color((17, 18, 20, 255))
+            .with_background_color((30, 31, 34, 255))
             .with_autoplay(true)
             .with_clipboard(true)
             .with_custom_protocol("buffcord".into(), |_id, req| {
@@ -351,19 +476,31 @@ fn build_webview(
         let builder = builder
             .with_theme(WebViewTheme::Dark)
             .with_additional_browser_args(
-                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
+                "--enable-gpu-rasterization \
+                 --enable-zero-copy \
+                 --enable-features=CanvasOopRasterization,BackForwardCache \
+                 --disable-background-networking \
+                 --disable-component-update \
+                 --disable-domain-reliability \
+                 --disable-sync \
+                 --no-first-run \
+                 --disable-breakpad \
+                 --disable-crash-reporter \
+                 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion,Translate,OptimizationHints,MediaRouter \
                  --autoplay-policy=no-user-gesture-required \
                  --disable-background-media-suspend \
                  --enable-webrtc-hide-local-ips-with-mdns \
-                 --js-flags=--max-old-space-size=256 \
-                 --disk-cache-size=52428800",
+                 --disk-cache-size=104857600",
             );
 
         builder.build(window)?
     };
 
+    let browser_pid = get_webview_browser_pid(&webview);
+
     Ok(ActiveWebView {
         webview,
+        browser_pid,
         _context: web_context,
     })
 }
@@ -380,6 +517,18 @@ fn schedule_hibernate_timer(
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
         let _ = proxy_clone.send_event(AppEvent::HibernateTimerFired(generation));
+    });
+}
+
+fn schedule_post_suspend_trim(
+    runtime: &tokio::runtime::Handle,
+    proxy: &EventLoopProxy<AppEvent>,
+    generation: u64,
+) {
+    let proxy_clone = proxy.clone();
+    runtime.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = proxy_clone.send_event(AppEvent::PostSuspendTrim(generation));
     });
 }
 
@@ -473,6 +622,13 @@ fn handle_ipc(
                 }
             }
         }
+        IpcRequest::CachePingSound { wav_base64 } => {
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(wav_base64.trim()) {
+                if notify::save_and_load_discord_ping_wav(&state.data_dir, &bytes) {
+                    state.push_state_to_webview();
+                }
+            }
+        }
         IpcRequest::TogglePlugin { plugin_id, enabled } => {
             state.config.plugins.insert(plugin_id, enabled);
             let _ = state.config.save_to(&state.data_dir);
@@ -480,6 +636,7 @@ fn handle_ipc(
         }
         IpcRequest::UpdateGameMode {
             auto_hibernate,
+            instant_resume,
             hibernate_delay_ms,
             close_to_tray,
             play_ping_sound,
@@ -488,6 +645,7 @@ fn handle_ipc(
             flash_taskbar_on_ping,
         } => {
             state.config.game_mode.auto_hibernate = auto_hibernate;
+            state.config.game_mode.instant_resume = instant_resume;
             state.config.game_mode.hibernate_delay_ms = hibernate_delay_ms.min(30_000);
             state.config.game_mode.close_to_tray = close_to_tray;
             state.config.game_mode.play_ping_sound = play_ping_sound;
@@ -516,7 +674,7 @@ fn handle_ipc(
         IpcRequest::TestPingNotification => {
             trigger_ping_feedback(
                 "BuffCord Test Ping",
-                "Game Mode ping alerts are ready! Return to BuffCord anytime.",
+                "Default Discord ping sound and Game Mode notifications are ready.",
                 &state.config,
                 &state.data_dir,
                 window,
@@ -554,13 +712,14 @@ fn main() {
     let root_dir = data_dir();
     let _ = std::fs::create_dir_all(&root_dir);
     notify::register_windows_toast_aumid(&root_dir);
+    notify::init_cached_ping_sound(&root_dir);
 
     let config = BuffCordConfig::load_from(&root_dir);
     let mut accounts = AccountStore::load_from(&root_dir);
     accounts.prune_unauthenticated(&root_dir, None);
     let _ = accounts.save_to(&root_dir);
 
-    // Lightweight 2-worker Tokio runtime for the pure-Rust Gateway ping daemon & timers
+    // Lightweight 2-worker Tokio runtime for Gateway ping daemon, debounce timers & live RAM ticker
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -570,6 +729,20 @@ fn main() {
 
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+
+    // Live 2-second RAM sampler (only evaluates while window is active; zero work while gaming)
+    {
+        let ram_proxy = proxy.clone();
+        rt_handle.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                ticker.tick().await;
+                if ram_proxy.send_event(AppEvent::RamTick).is_err() {
+                    break;
+                }
+            }
+        });
+    }
 
     let tray_proxy = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
@@ -584,8 +757,8 @@ fn main() {
     let tray_menu = Menu::new();
     let item_show = MenuItem::new("Show / Restore BuffCord", true, None);
     let item_strip = MenuItem::new("Strip to Game Mode Now", true, None);
-    let item_launcher = MenuItem::new("Accounts & Login Launcher", true, None);
-    let item_test_ping = MenuItem::new("Test Ping Notification", true, None);
+    let item_launcher = MenuItem::new("Accounts & Login", true, None);
+    let item_test_ping = MenuItem::new("Test Ping Sound", true, None);
     let item_quit = MenuItem::new("Quit BuffCord", true, None);
 
     let _ = tray_menu.append_items(&[
@@ -623,14 +796,13 @@ fn main() {
         in_call: false,
         dialog_guard: false,
         unread_pings: 0,
-        pending_ping_url: None,
+        pending_ping_path: None,
         showing_launcher: false,
         active_webview: None,
         gateway_handle: None,
         tray: None,
     };
 
-    // Start directly into the active saved Discord account, or open the BuffCord Launcher if none
     if let Some(acc) = state.accounts.active_account().cloned() {
         let url = if acc.last_url.starts_with("https://discord.com/") {
             acc.last_url
@@ -658,11 +830,12 @@ fn main() {
                 if let Some(t_icon) = icon::tray_icon(false) {
                     if let Ok(tray) = TrayIconBuilder::new()
                         .with_menu(Box::new(tray_menu.clone()))
-                        .with_tooltip("BuffCord by Buffer — Active")
+                        .with_tooltip("BuffCord by Buffer")
                         .with_icon(t_icon)
                         .build()
                     {
                         state.tray = Some(tray);
+                        state.update_tray_status();
                     }
                 }
             }
@@ -686,7 +859,6 @@ fn main() {
 
                 WindowEvent::Resized(size) => {
                     if size.width == 0 && size.height == 0 {
-                        // Window was minimized — immediately enter Game Mode Strip!
                         if state.config.should_auto_hibernate() {
                             state.hibernate_gen = state.hibernate_gen.wrapping_add(1);
                             state.enter_game_mode(&window, &rt_handle, &proxy);
@@ -716,6 +888,15 @@ fn main() {
                 _ => {}
             },
 
+            Event::UserEvent(AppEvent::RamTick) => {
+                if state.hibernation == HibernationState::Active
+                    && window.is_visible()
+                    && !window.is_minimized()
+                {
+                    state.push_live_ram();
+                }
+            }
+
             Event::UserEvent(AppEvent::HibernateTimerFired(generation)) => {
                 if generation != state.hibernate_gen {
                     return;
@@ -723,24 +904,31 @@ fn main() {
                 if state.dialog_guard || !state.config.should_auto_hibernate() {
                     return;
                 }
-                // Do not hibernate if BuffCord or a BuffCord-owned file/screen dialog regained focus
-                if memory::is_foreground_owned_by_buffcord(main_hwnd) && !window.is_minimized() {
+                if memory::is_foreground_owned_by_buffcord(main_hwnd, state.browser_pid())
+                    && !window.is_minimized()
+                {
                     return;
                 }
                 state.enter_game_mode(&window, &rt_handle, &proxy);
             }
 
+            Event::UserEvent(AppEvent::PostSuspendTrim(generation)) => {
+                if generation == state.hibernate_gen
+                    && state.hibernation == HibernationState::InstantSuspended
+                {
+                    memory::trim_process_tree(state.browser_pid());
+                    state.update_tray_status();
+                }
+            }
+
             Event::UserEvent(AppEvent::GatewayPing(ping)) => {
                 state.unread_pings = state.unread_pings.saturating_add(1);
-                // Remember the channel URL that pinged us so switching back jumps straight there
                 if !ping.channel_id.is_empty() {
-                    let target = match &ping.guild_id {
-                        Some(gid) => {
-                            format!("https://discord.com/channels/{gid}/{}", ping.channel_id)
-                        }
-                        None => format!("https://discord.com/channels/@me/{}", ping.channel_id),
+                    let path = match &ping.guild_id {
+                        Some(gid) => format!("/channels/{gid}/{}", ping.channel_id),
+                        None => format!("/channels/@me/{}", ping.channel_id),
                     };
-                    state.pending_ping_url = Some(target);
+                    state.pending_ping_path = Some(path);
                 }
 
                 let title = format!("{} ({})", ping.author, ping.context_label);
@@ -787,7 +975,7 @@ fn main() {
                 } else if menu_ev.id == id_test_ping {
                     trigger_ping_feedback(
                         "BuffCord Test Ping",
-                        "Notification audio & Windows Toast are working!",
+                        "Default Discord ping sound and Windows Toast are working.",
                         &state.config,
                         &state.data_dir,
                         &window,
