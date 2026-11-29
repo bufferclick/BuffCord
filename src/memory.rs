@@ -142,11 +142,7 @@ pub fn is_foreground_owned_by_buffcord(main_hwnd: isize) -> bool {
         }
 
         let root_owner = GetAncestor(fg, GA_ROOTOWNER);
-        if root_owner == main {
-            return true;
-        }
-
-        false
+        root_owner == main
     }
 }
 
