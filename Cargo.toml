@@ -1,9 +1,9 @@
 [package]
 name = "buffcord"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 authors = ["Buffer"]
-description = "Extremely lightweight Discord alternative for Windows by Buffer, inspired by Vencord"
+description = "Ultra-fast, lightweight Discord alternative for Windows by Buffer, inspired by Vencord"
 license = "MIT"
 repository = "https://github.com/bufferclick/BuffCord"
 
@@ -24,12 +24,15 @@ wry = { version = "0.58", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tauri-winrt-notification = "0.8"
+webview2-com = "0.39"
+windows-core = "0.62"
 windows-registry = "0.6"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Security_Cryptography",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_UI_Shell",

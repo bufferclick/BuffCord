@@ -1,21 +1,21 @@
 /*
  * BuffCord Runtime Engine — Made by Buffer
- * Vencord-inspired lightweight Discord patcher, telemetry blocker, bloat stripper,
- * multi-account switcher bar, Call-Safe Game Mode, and WebScreenShareFixes.
+ * Native-Discord UI integration (zero emojis), sub-millisecond TurboChannelCache
+ * (hover prefetch + SWR cache across fetch & XHR), Instant Resume SPA routing,
+ * authentic Discord default ping sound capture, Vencord-inspired plugins & WebScreenShareFixes.
  */
 (function () {
   "use strict";
   if (window.__BUFFCORD_INITIALIZED__) return;
   window.__BUFFCORD_INITIALIZED__ = true;
 
-  // Only inject full Discord patches on discord.com (not buffcord:// launcher)
   const isDiscordHost =
     typeof location !== "undefined" &&
     /(^|\.)discord\.com$/i.test(location.hostname || "");
   if (!isDiscordHost) return;
 
   // ---------------------------------------------------------------------------
-  // IPC Helper
+  // IPC Helper & State
   // ---------------------------------------------------------------------------
   function sendIpc(payload) {
     try {
@@ -26,12 +26,13 @@
   }
 
   let state = {
-    version: "2.0.0",
+    version: "2.1.0",
     active_profile_id: null,
     accounts: [],
     config: {
       game_mode: {
         auto_hibernate: true,
+        instant_resume: true,
         hibernate_delay_ms: 1500,
         close_to_tray: true,
         play_ping_sound: true,
@@ -40,7 +41,7 @@
         flash_taskbar_on_ping: true,
       },
       plugins: {
-        ultra_light_strip: true,
+        turbo_cache: true,
         no_track: true,
         game_mode_hibernate: true,
         web_screen_share_fixes: true,
@@ -48,6 +49,7 @@
         call_timer: true,
         clear_urls: true,
         fav_emoji_first: true,
+        hide_nitro_upsells: false,
         no_reply_mention: false,
         silent_typing: false,
         compact_mode: false,
@@ -56,9 +58,10 @@
       quick_css: "",
     },
     plugin_catalog: [],
-    ram_mb: 0,
+    ram: { total_mb: 0, host_mb: 0, webview_mb: 0, process_count: 1 },
     in_call: false,
     auto_hibernate_active: true,
+    has_cached_discord_ping: false,
   };
 
   function isPluginOn(id) {
@@ -66,7 +69,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 1. NoTrack (Vencord-inspired): Disable Sentry + Block /science & /metrics
+  // 1. NoTrack (Strict Telemetry-Only: keeps Quests, Profiles & all features!)
   // ---------------------------------------------------------------------------
   try {
     Object.defineProperty(window, "DiscordSentry", {
@@ -79,12 +82,16 @@
   } catch (_) {}
 
   const BLOCKED_TELEMETRY_RE =
-    /\/api\/v\d+\/(science|metrics|track|quests|collectibles-marketing|promotions)|sentry\.io|google-analytics\.com|googletagmanager\.com/i;
+    /\/api\/v\d+\/(science|metrics|track)(\?|$)|sentry\.io|google-analytics\.com|googletagmanager\.com/i;
   const TYPING_RE = /\/api\/v\d+\/channels\/\d+\/typing$/i;
   const USERS_ME_RE = /\/api\/v\d+\/users\/@me(\?|$)/i;
+  const CHANNEL_MSGS_RE = /\/api\/v\d+\/channels\/(\d+)\/messages(\?.*)?$/i;
+  const USER_PROFILE_RE = /\/api\/v\d+\/users\/(\d+)\/profile(\?.*)?$/i;
 
   let capturedToken = null;
   let capturedUserId = null;
+
+  const origFetch = window.fetch.bind(window);
 
   function reportToken(rawToken) {
     if (!rawToken || typeof rawToken !== "string") return;
@@ -93,7 +100,6 @@
     if (clean === capturedToken) return;
     capturedToken = clean;
     sendIpc({ type: "token_captured", token: clean });
-    // Fetch /users/@me once if we haven't detected profile metadata yet
     if (!capturedUserId) {
       try {
         origFetch("https://discord.com/api/v9/users/@me", {
@@ -108,9 +114,6 @@
 
   function reportUserObj(user) {
     if (!user || !user.id || !user.username) return;
-    if (capturedUserId === user.id && capturedToken) {
-      // Still sync in case username/avatar changed during Edit Profile!
-    }
     capturedUserId = String(user.id);
     sendIpc({
       type: "account_detected",
@@ -122,14 +125,180 @@
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // 2. TurboChannelCache: Sub-millisecond Hover Prefetch + SWR Cache (fetch & XHR)
+  // ---------------------------------------------------------------------------
+  const CHANNEL_CACHE_TTL_MS = 10000;
+  const PROFILE_CACHE_TTL_MS = 45000;
+  const MAX_CACHE_ENTRIES = 80;
+
+  // Map<normalizedUrl, { status, contentType, bodyText, fetchedAt, kind, entityId }>
+  const apiCache = new Map();
+  // Map<normalizedUrl, Promise<{ status, contentType, bodyText } | null>>
+  const inflightPrefetch = new Map();
+  let lastPrefetchAt = 0;
+
+  function classifyCacheableGet(rawUrl) {
+    if (!isPluginOn("turbo_cache") || !rawUrl) return null;
+    try {
+      const u = new URL(rawUrl, location.origin);
+      if (!/(^|\.)discord\.com$/i.test(u.hostname)) return null;
+
+      const cm = u.pathname.match(/^\/api\/v\d+\/channels\/(\d+)\/messages$/i);
+      if (cm) {
+        // Only cache the latest messages view (never paginated history queries)
+        if (
+          u.searchParams.has("before") ||
+          u.searchParams.has("after") ||
+          u.searchParams.has("around")
+        ) {
+          return null;
+        }
+        const limit = u.searchParams.get("limit") || "50";
+        return {
+          key: "ch:" + cm[1] + ":" + limit,
+          kind: "channel",
+          entityId: cm[1],
+          ttl: CHANNEL_CACHE_TTL_MS,
+          fetchUrl: "https://discord.com/api/v9/channels/" + cm[1] + "/messages?limit=" + limit,
+        };
+      }
+
+      const pm = u.pathname.match(/^\/api\/v\d+\/users\/(\d+)\/profile$/i);
+      if (pm) {
+        return {
+          key: "pr:" + pm[1] + ":" + u.search,
+          kind: "profile",
+          entityId: pm[1],
+          ttl: PROFILE_CACHE_TTL_MS,
+          fetchUrl: u.toString(),
+        };
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function invalidateEntityCache(kind, entityId) {
+    if (!entityId) return;
+    const prefix = (kind === "channel" ? "ch:" : "pr:") + entityId + ":";
+    for (const k of apiCache.keys()) {
+      if (k.startsWith(prefix)) apiCache.delete(k);
+    }
+  }
+
+  function putCache(meta, status, contentType, bodyText) {
+    if (!meta || status !== 200 || !bodyText) return;
+    if (apiCache.has(meta.key)) apiCache.delete(meta.key);
+    apiCache.set(meta.key, {
+      status,
+      contentType: contentType || "application/json",
+      bodyText,
+      fetchedAt: Date.now(),
+      kind: meta.kind,
+      entityId: meta.entityId,
+    });
+    while (apiCache.size > MAX_CACHE_ENTRIES) {
+      const oldest = apiCache.keys().next().value;
+      apiCache.delete(oldest);
+    }
+  }
+
+  function getFreshCache(meta) {
+    if (!meta) return null;
+    const entry = apiCache.get(meta.key);
+    if (!entry) return null;
+    if (Date.now() - entry.fetchedAt > meta.ttl) {
+      apiCache.delete(meta.key);
+      return null;
+    }
+    return entry;
+  }
+
+  function startBackgroundPrefetch(meta) {
+    if (!meta || !capturedToken || !isPluginOn("turbo_cache")) return;
+    const existing = apiCache.get(meta.key);
+    if (existing && Date.now() - existing.fetchedAt < 4000) return;
+    if (inflightPrefetch.has(meta.key)) return;
+
+    const now = Date.now();
+    if (now - lastPrefetchAt < 55) return;
+    lastPrefetchAt = now;
+
+    const p = origFetch(meta.fetchUrl, {
+      method: "GET",
+      credentials: "include",
+      headers: { Authorization: capturedToken },
+    })
+      .then((res) => {
+        if (!res || !res.ok) return null;
+        const ct = res.headers.get("content-type") || "application/json";
+        return res.text().then((txt) => {
+          const item = { status: res.status, contentType: ct, bodyText: txt };
+          putCache(meta, res.status, ct, txt);
+          return item;
+        });
+      })
+      .catch(() => null)
+      .finally(() => {
+        inflightPrefetch.delete(meta.key);
+      });
+
+    inflightPrefetch.set(meta.key, p);
+  }
+
+  function prefetchChannelById(channelId) {
+    if (!channelId || !/^\d{16,22}$/.test(channelId)) return;
+    startBackgroundPrefetch({
+      key: "ch:" + channelId + ":50",
+      kind: "channel",
+      entityId: channelId,
+      ttl: CHANNEL_CACHE_TTL_MS,
+      fetchUrl: "https://discord.com/api/v9/channels/" + channelId + "/messages?limit=50",
+    });
+  }
+
+  // Hover & pointer-down speculative prefetch on channel / DM links
+  let hoverPrefetchTimer = null;
+  function extractChannelIdFromEl(target) {
+    if (!target || !target.closest) return null;
+    const link = target.closest('a[href^="/channels/"]');
+    if (!link) return null;
+    const href = link.getAttribute("href") || "";
+    const parts = href.split("/").filter(Boolean);
+    if (parts.length >= 3 && parts[0] === "channels" && /^\d{16,22}$/.test(parts[2])) {
+      return parts[2];
+    }
+    return null;
+  }
+
+  document.addEventListener(
+    "pointerover",
+    (e) => {
+      if (!isPluginOn("turbo_cache") || !capturedToken) return;
+      const cid = extractChannelIdFromEl(e.target);
+      if (!cid) return;
+      if (hoverPrefetchTimer) clearTimeout(hoverPrefetchTimer);
+      hoverPrefetchTimer = setTimeout(() => prefetchChannelById(cid), 35);
+    },
+    true
+  );
+
+  document.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (!isPluginOn("turbo_cache") || !capturedToken || e.button !== 0) return;
+      const cid = extractChannelIdFromEl(e.target);
+      if (cid) prefetchChannelById(cid);
+    },
+    true
+  );
+
   // Wrap fetch BEFORE Discord loads
-  const origFetch = window.fetch.bind(window);
   window.fetch = function (input, init) {
     try {
       const url = typeof input === "string" ? input : input && input.url ? input.url : "";
       const method = ((init && init.method) || "GET").toUpperCase();
 
-      // Inspect Authorization header on discord API calls for local Game Mode Ping Daemon
       if (/discord\.com\/api\//i.test(url) && init && init.headers) {
         let auth = null;
         if (init.headers instanceof Headers) {
@@ -147,7 +316,58 @@
         return Promise.resolve(new Response(null, { status: 204 }));
       }
 
+      // Invalidate cache on writes
+      if (method !== "GET") {
+        const cm = url.match(CHANNEL_MSGS_RE);
+        if (cm) invalidateEntityCache("channel", cm[1]);
+        if (USERS_ME_RE.test(url)) apiCache.clear();
+      }
+
+      // TurboChannelCache hit or in-flight join on GET
+      const cacheMeta = method === "GET" ? classifyCacheableGet(url) : null;
+      if (cacheMeta) {
+        const hit = getFreshCache(cacheMeta);
+        if (hit) {
+          // Silently refresh in background if older than 3s so messages stay fresh
+          if (cacheMeta.kind === "channel" && Date.now() - hit.fetchedAt > 3000) {
+            startBackgroundPrefetch(cacheMeta);
+          }
+          return Promise.resolve(
+            new Response(hit.bodyText, {
+              status: hit.status,
+              headers: { "content-type": hit.contentType },
+            })
+          );
+        }
+        const pending = inflightPrefetch.get(cacheMeta.key);
+        if (pending) {
+          return pending.then((item) => {
+            if (item) {
+              return new Response(item.bodyText, {
+                status: item.status,
+                headers: { "content-type": item.contentType },
+              });
+            }
+            return origFetch(input, init);
+          });
+        }
+      }
+
       const promise = origFetch(input, init);
+      if (cacheMeta) {
+        promise
+          .then((res) => {
+            if (res && res.ok) {
+              const ct = res.headers.get("content-type") || "application/json";
+              res
+                .clone()
+                .text()
+                .then((txt) => putCache(cacheMeta, res.status, ct, txt))
+                .catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
       if (USERS_ME_RE.test(url) && (method === "GET" || method === "PATCH")) {
         promise
           .then((res) => {
@@ -167,12 +387,59 @@
     }
   };
 
-  // Wrap XMLHttpRequest BEFORE Discord loads
+  // Wrap XMLHttpRequest BEFORE Discord loads (Discord superagent uses XHR for REST!)
   const origXhrOpen = XMLHttpRequest.prototype.open;
   const origXhrSend = XMLHttpRequest.prototype.send;
   const origXhrSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+  const origXhrAbort = XMLHttpRequest.prototype.abort;
+
+  XMLHttpRequest.prototype.abort = function () {
+    this.__bc_aborted = true;
+    return origXhrAbort.apply(this, arguments);
+  };
+
+  function fulfillXhrFromCache(xhr, url, item) {
+    if (xhr.__bc_aborted) return;
+    const bodyText = item.bodyText;
+    const status = item.status || 200;
+    const contentType = item.contentType || "application/json";
+
+    let parsedResp = bodyText;
+    if (xhr.responseType === "json") {
+      try {
+        parsedResp = JSON.parse(bodyText);
+      } catch (_) {
+        parsedResp = null;
+      }
+    }
+
+    const headerStr = "content-type: " + contentType + "\r\n";
+    const defineRO = (prop, val) => {
+      try {
+        Object.defineProperty(xhr, prop, { configurable: true, get: () => val });
+      } catch (_) {}
+    };
+
+    defineRO("status", status);
+    defineRO("statusText", status === 200 ? "OK" : "");
+    defineRO("responseURL", url);
+    defineRO("responseText", bodyText);
+    defineRO("response", parsedResp);
+
+    xhr.getAllResponseHeaders = () => headerStr;
+    xhr.getResponseHeader = (name) =>
+      String(name || "").toLowerCase() === "content-type" ? contentType : null;
+
+    defineRO("readyState", 4);
+    try {
+      xhr.dispatchEvent(new Event("readystatechange"));
+      xhr.dispatchEvent(new ProgressEvent("load", { loaded: bodyText.length, total: bodyText.length }));
+      xhr.dispatchEvent(new ProgressEvent("loadend", { loaded: bodyText.length, total: bodyText.length }));
+    } catch (_) {}
+  }
 
   XMLHttpRequest.prototype.open = function (method, url) {
+    this.__bc_aborted = false;
     this.__bc_url = typeof url === "string" ? url : String(url || "");
     this.__bc_method = String(method || "GET").toUpperCase();
     this.__bc_blocked =
@@ -180,6 +447,10 @@
       (isPluginOn("silent_typing") &&
         this.__bc_method === "POST" &&
         TYPING_RE.test(this.__bc_url));
+    this.__bc_cache_meta =
+      !this.__bc_blocked && this.__bc_method === "GET"
+        ? classifyCacheableGet(this.__bc_url)
+        : null;
     if (this.__bc_blocked) return;
     return origXhrOpen.apply(this, arguments);
   };
@@ -196,14 +467,69 @@
   };
 
   XMLHttpRequest.prototype.send = function () {
+    const sendArgs = arguments;
     if (this.__bc_blocked) {
       try {
-        Object.defineProperty(this, "status", { value: 204 });
-        Object.defineProperty(this, "readyState", { value: 4 });
-        if (typeof this.onload === "function") this.onload();
+        Object.defineProperty(this, "status", { configurable: true, value: 204 });
+        Object.defineProperty(this, "readyState", { configurable: true, value: 4 });
+        this.dispatchEvent(new Event("readystatechange"));
+        this.dispatchEvent(new ProgressEvent("load"));
+        this.dispatchEvent(new ProgressEvent("loadend"));
       } catch (_) {}
       return;
     }
+
+    // Invalidate cache on write calls
+    if (this.__bc_method !== "GET" && this.__bc_url) {
+      const cm = this.__bc_url.match(CHANNEL_MSGS_RE);
+      if (cm) invalidateEntityCache("channel", cm[1]);
+      if (USERS_ME_RE.test(this.__bc_url)) apiCache.clear();
+    }
+
+    const canUseTextCache =
+      this.__bc_cache_meta &&
+      (!this.responseType || this.responseType === "text" || this.responseType === "json");
+
+    if (canUseTextCache) {
+      const meta = this.__bc_cache_meta;
+      const hit = getFreshCache(meta);
+      if (hit) {
+        if (meta.kind === "channel" && Date.now() - hit.fetchedAt > 3000) {
+          startBackgroundPrefetch(meta);
+        }
+        queueMicrotask(() => fulfillXhrFromCache(this, this.__bc_url, hit));
+        return;
+      }
+      const pending = inflightPrefetch.get(meta.key);
+      if (pending) {
+        pending.then((item) => {
+          if (this.__bc_aborted) return;
+          if (item) {
+            fulfillXhrFromCache(this, this.__bc_url, item);
+          } else {
+            origXhrSend.apply(this, sendArgs);
+          }
+        });
+        return;
+      }
+
+      // Miss: listen for response and populate cache
+      this.addEventListener("load", () => {
+        try {
+          if (this.status === 200) {
+            const ct = this.getResponseHeader("content-type") || "application/json";
+            const txt =
+              this.responseType === "json"
+                ? JSON.stringify(this.response)
+                : typeof this.responseText === "string"
+                  ? this.responseText
+                  : null;
+            if (txt) putCache(meta, 200, ct, txt);
+          }
+        } catch (_) {}
+      });
+    }
+
     if (
       USERS_ME_RE.test(this.__bc_url || "") &&
       (this.__bc_method === "GET" || this.__bc_method === "PATCH")
@@ -216,7 +542,8 @@
         } catch (_) {}
       });
     }
-    return origXhrSend.apply(this, arguments);
+
+    return origXhrSend.apply(this, sendArgs);
   };
 
   if (navigator.sendBeacon) {
@@ -230,8 +557,163 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 2. WebScreenShareFixes (inspired by Vencord's webScreenShareFixes.web)
-  //    + Accurate Voice/Video/ScreenShare Call Detection for Call-Safe Mode!
+  // 3. Official Default Discord Ping Sound Capture (`message1` -> Rust WAV)
+  // ---------------------------------------------------------------------------
+  let pingCaptureAttempted = false;
+  let pingCaptureInFlight = false;
+
+  function encodeMonoWavBase64(audioBuffer) {
+    const sampleRate = audioBuffer.sampleRate || 44100;
+    const numChannels = audioBuffer.numberOfChannels || 1;
+    const len = audioBuffer.length;
+    const dataBytes = len * 2;
+    const buf = new ArrayBuffer(44 + dataBytes);
+    const view = new DataView(buf);
+
+    const writeStr = (off, s) => {
+      for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+    };
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + dataBytes, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, dataBytes, true);
+
+    const ch0 = audioBuffer.getChannelData(0);
+    const ch1 = numChannels > 1 ? audioBuffer.getChannelData(1) : null;
+    let offset = 44;
+    for (let i = 0; i < len; i++) {
+      const sample = ch1 ? (ch0[i] + ch1[i]) * 0.5 : ch0[i];
+      const clamped = Math.max(-1, Math.min(1, sample));
+      view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+      offset += 2;
+    }
+
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  async function tryDecodeAndCacheAudioUrl(url) {
+    if (!url || state.has_cached_discord_ping || pingCaptureInFlight) return false;
+    pingCaptureInFlight = true;
+    try {
+      const res = await origFetch(url, { credentials: "same-origin" });
+      if (!res || !res.ok) return false;
+      const arr = await res.arrayBuffer();
+      if (!arr || arr.byteLength < 512 || arr.byteLength > 250000) return false;
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return false;
+      const ctx = new Ctx();
+      try {
+        const decoded = await ctx.decodeAudioData(arr);
+        if (decoded && decoded.duration > 0.05 && decoded.duration < 3.0) {
+          const wavBase64 = encodeMonoWavBase64(decoded);
+          sendIpc({ type: "cache_ping_sound", wav_base64: wavBase64 });
+          state.has_cached_discord_ping = true;
+          return true;
+        }
+      } finally {
+        try {
+          await ctx.close();
+        } catch (_) {}
+      }
+    } catch (_) {
+    } finally {
+      pingCaptureInFlight = false;
+    }
+    return false;
+  }
+
+  function findMessage1UrlFromWebpack() {
+    try {
+      const chunk = window.webpackChunkdiscord_app;
+      if (!Array.isArray(chunk)) return null;
+      let foundUrl = null;
+      const sym = Symbol("bc_snd");
+      chunk.push([
+        [sym],
+        {},
+        (req) => {
+          if (!req || !req.m) return;
+          for (const id of Object.keys(req.m)) {
+            const src = String(req.m[id] || "");
+            if (src.includes("./message1.mp3") || src.includes('"message1"')) {
+              try {
+                const mod = req(id);
+                if (typeof mod === "function" && typeof mod.keys === "function") {
+                  const keys = mod.keys();
+                  if (keys.includes("./message1.mp3")) {
+                    const resolved = mod("./message1.mp3");
+                    if (typeof resolved === "string" && resolved.endsWith(".mp3")) {
+                      foundUrl = resolved.startsWith("http")
+                        ? resolved
+                        : location.origin + (resolved.startsWith("/") ? resolved : "/assets/" + resolved);
+                      return;
+                    }
+                  }
+                }
+              } catch (_) {}
+            }
+          }
+        },
+      ]);
+      chunk.pop();
+      return foundUrl;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function captureOfficialDiscordPing() {
+    if (pingCaptureAttempted || state.has_cached_discord_ping) return;
+    pingCaptureAttempted = true;
+
+    const candidates = [];
+    const wpUrl = findMessage1UrlFromWebpack();
+    if (wpUrl) candidates.push(wpUrl);
+    candidates.push(
+      "https://discord.com/assets/dd920c06a01e5bb8b09678581e29d56f.mp3",
+      "https://discord.com/assets/84c9fa3d07da865278bd77c97d952db4.mp3"
+    );
+
+    for (const url of candidates) {
+      if (await tryDecodeAndCacheAudioUrl(url)) return;
+    }
+  }
+
+  // Passively hook window.Audio so if Discord plays message1 and we haven't cached it yet, we catch it
+  if (typeof window.Audio === "function") {
+    const OrigAudio = window.Audio;
+    window.Audio = function (src) {
+      if (
+        !state.has_cached_discord_ping &&
+        typeof src === "string" &&
+        /\/assets\/[a-f0-9]+\.mp3$/i.test(src) &&
+        /dd920c06|84c9fa3d/i.test(src)
+      ) {
+        tryDecodeAndCacheAudioUrl(src);
+      }
+      return new OrigAudio(src);
+    };
+    window.Audio.prototype = OrigAudio.prototype;
+    Object.setPrototypeOf(window.Audio, OrigAudio);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. WebScreenShareFixes (Vencord-inspired) + Accurate Call Detection
   // ---------------------------------------------------------------------------
   const activePeerConnections = new Set();
   let lastReportedInCall = false;
@@ -253,7 +735,7 @@
     if (inCall !== lastReportedInCall) {
       lastReportedInCall = inCall;
       sendIpc({ type: "call_state_changed", in_call: inCall });
-      updateBarCallBadge(inCall);
+      updateCallBadge(inCall);
     }
   }
 
@@ -293,18 +775,15 @@
         return origClose();
       };
 
-      // Vencord WebScreenShareFixes: unlock bitrate & stereo stream audio in SDP
       const origSetRemote = pc.setRemoteDescription.bind(pc);
       pc.setRemoteDescription = function (desc) {
         try {
           if (isPluginOn("web_screen_share_fixes") && desc && desc.sdp) {
             let sdp = desc.sdp;
-            // Lift Chromium's low 2500kbps video cap & boost start bitrate
             sdp = sdp.replace(/x-google-max-bitrate=\d+/g, "x-google-max-bitrate=80000");
             sdp = addFmtpParams(sdp, /^(H264|H265|VP8|VP9|AV1)$/i, {
               "x-google-start-bitrate": "2500",
             });
-            // Enable stereo Opus when video/screen stream is present
             if (/^m=video /m.test(sdp)) {
               sdp = addFmtpParams(sdp, /^opus$/i, {
                 stereo: "1",
@@ -324,7 +803,7 @@
     Object.setPrototypeOf(window.RTCPeerConnection, OrigRTCPC);
   }
 
-  // Vencord WebScreenShareFixes: fix Discord's stream thumbnail srcObject memory leak!
+  // Vencord WebScreenShareFixes: fix Discord's stream thumbnail srcObject memory leak
   try {
     const origRemoveAttr = HTMLMediaElement.prototype.removeAttribute;
     HTMLMediaElement.prototype.removeAttribute = function (name) {
@@ -339,7 +818,7 @@
     };
   } catch (_) {}
 
-  // Dialog guard when opening screen share picker or camera/mic prompt or file picker
+  // Dialog guard for screen share picker, camera/mic prompts, and file/avatar uploads
   if (navigator.mediaDevices) {
     if (typeof navigator.mediaDevices.getDisplayMedia === "function") {
       const origGdm = navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices);
@@ -376,7 +855,7 @@
   );
 
   // ---------------------------------------------------------------------------
-  // 3. ClearURLs (Vencord-inspired): strip tracking params on clicks & pastes
+  // 5. ClearURLs (Vencord-inspired)
   // ---------------------------------------------------------------------------
   const TRACKING_PARAMS = new Set([
     "utm_source",
@@ -428,156 +907,166 @@
   );
 
   // ---------------------------------------------------------------------------
-  // 4. UltraLightStrip + MemorySaver + CompactMode + Call-Safe Strip CSS
+  // 6. Native-Discord Integrated Styles (ZERO #app-mount shift, ZERO broken popouts)
   // ---------------------------------------------------------------------------
-  const TOPBAR_HEIGHT = 32;
-
   const BASE_CSS = `
-    /* Reserve sleek 32px top bar for BuffCord chrome */
-    #app-mount {
-      top: ${TOPBAR_HEIGHT}px !important;
-      height: calc(100vh - ${TOPBAR_HEIGHT}px) !important;
-      position: fixed !important;
-      left: 0 !important;
-      right: 0 !important;
-    }
-
-    #buffcord-topbar {
+    /* Native-integrated controls sitting cleanly inside Discord's existing 32px top bar */
+    #bc-top-left,
+    #bc-top-right {
       position: fixed;
-      top: 0; left: 0; right: 0;
-      height: ${TOPBAR_HEIGHT}px;
-      background: #111214;
-      border-bottom: 1px solid #23252a;
+      top: 0;
+      height: 32px;
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      padding: 0 10px;
-      z-index: 2147483000;
-      font-family: "Segoe UI", system-ui, sans-serif;
+      gap: 4px;
+      z-index: 101;
+      font-family: "gg sans", "Noto Sans", "Segoe UI", system-ui, sans-serif;
       font-size: 12px;
-      color: #e3e5e8;
       user-select: none;
+      pointer-events: auto;
     }
-    #buffcord-topbar .bc-group {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      min-width: 0;
-    }
-    #buffcord-topbar .bc-brand {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      font-weight: 800;
-      letter-spacing: -0.01em;
-      color: #fff;
-    }
-    #buffcord-topbar .bc-bolt {
-      width: 18px;
-      height: 18px;
-      border-radius: 5px;
-      background: linear-gradient(135deg, #5865f2, #38bdf8);
-      display: inline-grid;
-      place-items: center;
-      font-size: 11px;
-    }
-    #buffcord-topbar .bc-by {
-      color: #80848e;
-      font-weight: 500;
-      font-size: 11px;
-    }
-    #buffcord-topbar .bc-pill {
-      background: #1e1f22;
-      border: 1px solid #2e3035;
-      border-radius: 6px;
-      padding: 2px 8px;
-      font-size: 11px;
+    #bc-top-left { left: 10px; }
+    #bc-top-right { right: 86px; }
+    html.bc-fullscreen #bc-top-left,
+    html.bc-fullscreen #bc-top-right { display: none !important; }
+
+    .bc-nav-btn {
+      height: 24px;
+      padding: 0 7px;
+      border: none;
+      border-radius: 4px;
+      background: transparent;
       color: #b5bac1;
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-    }
-    #buffcord-topbar .bc-pill.call {
-      background: rgba(35, 165, 90, 0.16);
-      border-color: rgba(35, 165, 90, 0.45);
-      color: #4ade80;
-      font-weight: 700;
-    }
-    #buffcord-topbar .bc-btn {
-      background: #1e1f22;
-      border: 1px solid #2e3035;
-      border-radius: 6px;
-      color: #dbdee1;
-      padding: 3px 9px;
-      font-size: 11px;
-      font-weight: 600;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       gap: 5px;
+      transition: background 80ms ease, color 80ms ease;
     }
-    #buffcord-topbar .bc-btn:hover {
-      background: #2b2d31;
-      border-color: #5865f2;
-      color: #fff;
+    .bc-nav-btn:hover {
+      background: rgba(78, 80, 88, 0.4);
+      color: #f2f3f5;
     }
-    #buffcord-topbar .bc-btn.accent {
-      background: #5865f2;
-      border-color: #5865f2;
-      color: #fff;
+    .bc-nav-icon-btn {
+      width: 26px;
+      height: 24px;
+      padding: 0;
+      border: none;
+      border-radius: 4px;
+      background: transparent;
+      color: #b5bac1;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 80ms ease, color 80ms ease;
     }
-    #buffcord-topbar .bc-btn.accent:hover {
-      background: #4752c4;
+    .bc-nav-icon-btn:hover {
+      background: rgba(78, 80, 88, 0.4);
+      color: #f2f3f5;
     }
-    #buffcord-topbar .bc-acc-avatar {
+    .bc-avatar-mini {
       width: 16px;
       height: 16px;
       border-radius: 50%;
-      object-fit: cover;
       background: #5865f2;
+      color: #fff;
+      font-size: 9px;
+      font-weight: 700;
       display: inline-grid;
       place-items: center;
-      font-size: 9px;
-      font-weight: 800;
-      color: #fff;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .bc-avatar-mini img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .bc-ram-readout {
+      font-size: 11px;
+      font-weight: 500;
+      color: #949ba4;
+      padding: 0 6px;
+      height: 24px;
+      display: inline-flex;
+      align-items: center;
+      border-radius: 4px;
+      font-variant-numeric: tabular-nums;
+      cursor: default;
+    }
+    .bc-ram-readout:hover {
+      background: rgba(78, 80, 88, 0.25);
+      color: #dbdee1;
+    }
+    .bc-call-chip {
+      height: 20px;
+      padding: 0 7px;
+      border-radius: 4px;
+      background: rgba(35, 165, 90, 0.16);
+      color: #23a55a;
+      font-size: 11px;
+      font-weight: 600;
+      display: none;
+      align-items: center;
+      gap: 5px;
+      margin-right: 4px;
+    }
+    .bc-call-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #23a55a;
     }
 
-    /* Account Switcher Dropdown */
+    /* Native Discord Context Menu style Account Switcher */
     #buffcord-acc-menu {
       position: fixed;
-      top: ${TOPBAR_HEIGHT + 4}px;
-      left: 160px;
-      width: 270px;
-      background: #181a1f;
-      border: 1px solid #2e323d;
-      border-radius: 10px;
-      padding: 8px;
-      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
-      z-index: 2147483100;
-      font-family: "Segoe UI", system-ui, sans-serif;
-      color: #f2f4f8;
+      top: 34px;
+      left: 10px;
+      width: 248px;
+      background: #111214;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 6px;
+      padding: 6px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      z-index: 99998;
+      font-family: "gg sans", "Noto Sans", "Segoe UI", system-ui, sans-serif;
+      color: #dbdee1;
       display: none;
     }
     #buffcord-acc-menu.open { display: block; }
     #buffcord-acc-menu .bc-menu-head {
-      font-size: 10px;
+      font-size: 11px;
       text-transform: uppercase;
-      letter-spacing: 0.08em;
+      letter-spacing: 0.02em;
       color: #949ba4;
-      padding: 4px 6px 6px;
+      padding: 4px 8px 6px;
       font-weight: 700;
     }
     #buffcord-acc-menu .bc-acc-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 7px 8px;
-      border-radius: 7px;
+      padding: 6px 8px;
+      border-radius: 4px;
       cursor: pointer;
       gap: 8px;
     }
-    #buffcord-acc-menu .bc-acc-row:hover { background: #262933; }
-    #buffcord-acc-menu .bc-acc-row.active { background: rgba(88, 101, 242, 0.18); }
+    #buffcord-acc-menu .bc-acc-row:hover {
+      background: #4752c4;
+      color: #fff;
+    }
+    #buffcord-acc-menu .bc-acc-row:hover .bc-acc-un { color: rgba(255, 255, 255, 0.8); }
+    #buffcord-acc-menu .bc-acc-row.active {
+      background: rgba(88, 101, 242, 0.16);
+    }
+    #buffcord-acc-menu .bc-acc-row.active:hover {
+      background: #4752c4;
+    }
     #buffcord-acc-menu .bc-acc-info {
       display: flex;
       align-items: center;
@@ -587,35 +1076,50 @@
     }
     #buffcord-acc-menu .bc-acc-info img,
     #buffcord-acc-menu .bc-acc-info .bc-init {
-      width: 26px;
-      height: 26px;
+      width: 24px;
+      height: 24px;
       border-radius: 50%;
       flex-shrink: 0;
       object-fit: cover;
       background: #5865f2;
+      color: #fff;
       display: grid;
       place-items: center;
-      font-weight: 700;
-      font-size: 12px;
+      font-weight: 600;
+      font-size: 11px;
     }
     #buffcord-acc-menu .bc-acc-names { min-width: 0; }
     #buffcord-acc-menu .bc-acc-dn {
-      font-size: 12px; font-weight: 700;
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      font-size: 13px;
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: flex;
+      align-items: center;
+      gap: 5px;
     }
     #buffcord-acc-menu .bc-acc-un { font-size: 11px; color: #949ba4; }
     #buffcord-acc-menu .bc-del {
       background: transparent;
       border: none;
-      color: #80848e;
+      color: #949ba4;
       cursor: pointer;
-      padding: 2px 5px;
+      width: 22px;
+      height: 22px;
       border-radius: 4px;
-      font-size: 12px;
+      display: inline-grid;
+      place-items: center;
+      flex-shrink: 0;
     }
-    #buffcord-acc-menu .bc-del:hover { color: #f23f42; background: rgba(242, 63, 66, 0.14); }
+    #buffcord-acc-menu .bc-del:hover {
+      color: #fff;
+      background: #da373c;
+    }
     #buffcord-acc-menu .bc-sep {
-      height: 1px; background: #2b2f3a; margin: 6px 0;
+      height: 1px;
+      background: rgba(255, 255, 255, 0.06);
+      margin: 4px 2px;
     }
     #buffcord-acc-menu .bc-menu-action {
       width: 100%;
@@ -624,78 +1128,161 @@
       color: #dbdee1;
       text-align: left;
       padding: 7px 8px;
-      border-radius: 7px;
+      border-radius: 4px;
       cursor: pointer;
-      font-size: 12px;
-      font-weight: 600;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      gap: 8px;
     }
-    #buffcord-acc-menu .bc-menu-action:hover { background: #262933; color: #38bdf8; }
+    #buffcord-acc-menu .bc-menu-action:hover {
+      background: #4752c4;
+      color: #fff;
+    }
 
-    /* Vencord-inspired BuffCord Settings & Plugins Modal */
+    /* Native Discord User Settings style Modal */
     #buffcord-modal-backdrop {
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.72);
-      z-index: 2147483200;
+      background: rgba(0, 0, 0, 0.7);
+      z-index: 99999;
       display: none;
       align-items: center;
       justify-content: center;
-      font-family: "Segoe UI", system-ui, sans-serif;
+      font-family: "gg sans", "Noto Sans", "Segoe UI", system-ui, sans-serif;
     }
     #buffcord-modal-backdrop.open { display: flex; }
     #buffcord-modal {
-      width: min(820px, 94vw);
-      max-height: 86vh;
-      background: #14161b;
-      border: 1px solid #2b2f3b;
-      border-radius: 14px;
+      width: min(880px, 92vw);
+      height: min(640px, 86vh);
+      background: #313338;
+      border-radius: 8px;
+      display: flex;
+      overflow: hidden;
+      color: #dbdee1;
+      box-shadow: 0 12px 48px rgba(0, 0, 0, 0.55);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .bc-sidebar {
+      width: 210px;
+      background: #2b2d31;
+      padding: 18px 10px;
       display: flex;
       flex-direction: column;
-      overflow: hidden;
-      color: #f2f4f8;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7);
+      gap: 2px;
+      flex-shrink: 0;
     }
-    .bc-modal-header {
-      padding: 14px 18px;
-      background: #111317;
-      border-bottom: 1px solid #252832;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-    .bc-modal-tabs {
-      display: flex;
-      gap: 6px;
-      padding: 10px 18px;
-      background: #111317;
-      border-bottom: 1px solid #252832;
+    .bc-sidebar-cat {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.02em;
+      color: #949ba4;
+      padding: 6px 10px 6px;
     }
     .bc-tab {
       background: transparent;
-      border: 1px solid transparent;
-      color: #98a2b3;
-      padding: 6px 12px;
-      border-radius: 7px;
+      border: none;
+      color: #b5bac1;
+      padding: 7px 10px;
+      border-radius: 4px;
       cursor: pointer;
-      font-size: 12px;
-      font-weight: 700;
+      font-family: inherit;
+      font-size: 14px;
+      font-weight: 500;
+      text-align: left;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      transition: background 80ms ease, color 80ms ease;
     }
-    .bc-tab:hover { background: #1e212a; color: #fff; }
-    .bc-tab.active { background: #5865f2; color: #fff; }
+    .bc-tab:hover {
+      background: rgba(78, 80, 88, 0.3);
+      color: #dbdee1;
+    }
+    .bc-tab.active {
+      background: rgba(78, 80, 88, 0.6);
+      color: #f2f3f5;
+      font-weight: 600;
+    }
+    .bc-sidebar-foot {
+      margin-top: auto;
+      padding: 10px 10px 0;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      font-size: 11px;
+      color: #949ba4;
+      line-height: 1.5;
+    }
+    .bc-content-wrap {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      background: #313338;
+    }
+    .bc-content-head {
+      padding: 18px 24px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .bc-content-title {
+      font-size: 18px;
+      font-weight: 700;
+      color: #f2f3f5;
+    }
+    .bc-esc-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      cursor: pointer;
+      background: transparent;
+      border: none;
+      color: #b5bac1;
+    }
+    .bc-esc-circle {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      border: 2px solid #b5bac1;
+      display: grid;
+      place-items: center;
+      transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
+    }
+    .bc-esc-wrap:hover .bc-esc-circle {
+      background: rgba(78, 80, 88, 0.4);
+      border-color: #f2f3f5;
+      color: #f2f3f5;
+    }
+    .bc-esc-label {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
     .bc-modal-body {
-      padding: 16px 18px;
+      padding: 18px 24px 24px;
       overflow-y: auto;
       flex: 1;
     }
+    .bc-section-desc {
+      font-size: 13px;
+      color: #b5bac1;
+      margin-bottom: 16px;
+      line-height: 1.45;
+    }
     .bc-plugin-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
       gap: 10px;
     }
     .bc-plugin-card {
-      background: #1b1e26;
-      border: 1px solid #2a2e3a;
-      border-radius: 10px;
+      background: #2b2d31;
+      border: 1px solid rgba(255, 255, 255, 0.04);
+      border-radius: 6px;
       padding: 12px 14px;
       display: flex;
       flex-direction: column;
@@ -707,115 +1294,181 @@
       justify-content: space-between;
       gap: 8px;
     }
-    .bc-plugin-name { font-weight: 700; font-size: 13px; color: #fff; }
+    .bc-plugin-name {
+      font-weight: 600;
+      font-size: 14px;
+      color: #f2f3f5;
+    }
     .bc-plugin-cat {
       font-size: 10px;
+      font-weight: 600;
       padding: 2px 6px;
-      border-radius: 4px;
-      background: #272b36;
-      color: #38bdf8;
+      border-radius: 3px;
+      background: #1e1f22;
+      color: #b5bac1;
       margin-left: 6px;
     }
-    .bc-plugin-desc { font-size: 12px; color: #9ea6b4; line-height: 1.4; }
-    .bc-gm-row {
+    .bc-plugin-desc {
+      font-size: 12px;
+      color: #b5bac1;
+      line-height: 1.4;
+    }
+    .bc-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 10px 12px;
-      background: #1b1e26;
-      border: 1px solid #2a2e3a;
-      border-radius: 9px;
-      margin-bottom: 8px;
+      gap: 16px;
+      padding: 12px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
     }
-    .bc-gm-row label { font-size: 13px; font-weight: 600; }
-    .bc-gm-row small { display: block; color: #98a2b3; font-size: 11px; margin-top: 2px; }
-    .bc-select {
-      background: #111317;
-      color: #fff;
-      border: 1px solid #323746;
-      border-radius: 6px;
-      padding: 5px 8px;
+    .bc-row:last-of-type { border-bottom: none; }
+    .bc-row-title {
+      font-size: 14px;
+      font-weight: 500;
+      color: #f2f3f5;
+    }
+    .bc-row-sub {
       font-size: 12px;
+      color: #b5bac1;
+      margin-top: 3px;
+      line-height: 1.4;
+    }
+    /* Native Discord Toggle Switch */
+    .bc-switch {
+      position: relative;
+      width: 40px;
+      height: 24px;
+      flex-shrink: 0;
+      display: inline-block;
+    }
+    .bc-switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+      position: absolute;
+    }
+    .bc-slider {
+      position: absolute;
+      inset: 0;
+      background: #80848e;
+      border-radius: 14px;
+      transition: background 140ms ease;
+      cursor: pointer;
+    }
+    .bc-slider::before {
+      content: "";
+      position: absolute;
+      width: 18px;
+      height: 18px;
+      left: 3px;
+      top: 3px;
+      background: #fff;
+      border-radius: 50%;
+      transition: transform 140ms ease;
+    }
+    .bc-switch input:checked + .bc-slider {
+      background: #23a55a;
+    }
+    .bc-switch input:checked + .bc-slider::before {
+      transform: translateX(16px);
+    }
+    .bc-select {
+      background: #1e1f22;
+      color: #dbdee1;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 4px;
+      padding: 6px 10px;
+      font-family: inherit;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .bc-btn-primary {
+      background: #5865f2;
+      border: none;
+      border-radius: 4px;
+      color: #fff;
+      padding: 8px 16px;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 100ms ease;
+    }
+    .bc-btn-primary:hover { background: #4752c4; }
+    .bc-btn-secondary {
+      background: #4e5058;
+      border: none;
+      border-radius: 4px;
+      color: #fff;
+      padding: 8px 14px;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 100ms ease;
+    }
+    .bc-btn-secondary:hover { background: #6d6f78; }
+    .bc-btn-danger {
+      background: transparent;
+      border: 1px solid #da373c;
+      border-radius: 4px;
+      color: #f23f42;
+      padding: 6px 12px;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .bc-btn-danger:hover {
+      background: #da373c;
+      color: #fff;
     }
     .bc-css-editor {
       width: 100%;
-      min-height: 220px;
-      background: #0e1014;
-      color: #c8f3ff;
-      border: 1px solid #2b2f3b;
-      border-radius: 9px;
+      min-height: 280px;
+      background: #1e1f22;
+      color: #dbdee1;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 6px;
       padding: 12px;
       font-family: Consolas, "Cascadia Code", monospace;
       font-size: 12px;
       resize: vertical;
+      outline: none;
     }
+    .bc-css-editor:focus { border-color: #5865f2; }
     #buffcord-call-timer {
       margin-left: 6px;
       font-family: Consolas, monospace;
       font-size: 11px;
-      font-weight: 700;
-      color: #4ade80;
+      font-weight: 600;
+      color: #23a55a;
     }
 
-    /* Call-Safe Game Mode Strip: collapses heavy UI paint while preserving live WebRTC calls */
+    /* Call-Safe Game Mode Strip: collapses heavy chat paint while keeping WebRTC alive */
     html.buffcord-call-strip [class*="chatContent"],
-    html.buffcord-call-strip [class*="membersWrap"],
-    html.buffcord-call-strip nav[aria-label*="Servers"] {
+    html.buffcord-call-strip [class*="membersWrap"] {
       visibility: hidden !important;
       contain: strict !important;
     }
-    html.buffcord-call-strip * {
-      animation: none !important;
-      transition: none !important;
-    }
   `;
 
-  // Surgical bloat removal CSS — explicitly preserves Emojis, Edit Profile, Voice/Video & Screen Share!
-  const ULTRA_LIGHT_STRIP_CSS = `
-    /* Strip Nitro, Shop, Quests, Discovery bloat links */
-    a[href="/store"],
-    a[href="/shop"],
-    a[href="/quest-home"],
-    a[href="/discovery"],
-    [data-list-item-id="guildsnav___guild-discover-button"],
-    [data-list-item-id*="nitro"],
-    [data-list-item-id*="shop"],
-    /* Strip Nitro Gift button & App Launcher clutter in chat input (KEEPS Emoji Picker!) */
-    button[aria-label*="Send a gift" i],
-    button[aria-label*="Gift" i][class*="button"],
-    [class*="appLauncher"],
-    /* Strip Nitro / Boost / Shop / Profile upsell banners & cards */
-    [class*="upsell"],
-    [class*="premiumPromo"],
-    [class*="nitroWheel"],
-    [class*="shopCard"],
-    [class*="questBanner"],
-    [class*="trialBadge"],
-    [class*="subscribeTooltip"],
-    /* Strip heavy Avatar Decorations & animated Profile Effects overlays (massive RAM/GPU win) */
-    img[src*="/avatar-decoration-presets/"],
-    [class*="avatarDecoration"],
-    [class*="profileEffects"],
-    [class*="effectLayer"],
-    [class*="burstGlow"] {
-      display: none !important;
-    }
-
-    /* Disable expensive GPU backdrop-filter blurs that cause FPS drops in games */
-    * {
-      backdrop-filter: none !important;
-      -webkit-backdrop-filter: none !important;
-    }
-  `;
-
+  // 100% feature-safe performance CSS (never hides or breaks profile cards, popouts, or Quests!)
   const MEMORY_SAVER_CSS = `
-    /* Pause unnecessary CSS transitions & decorative pulses */
-    [class*="avatar"]:not(:hover),
-    [class*="icon"]:not(:hover) {
+    li[id^="chat-messages-"] {
+      contain: layout style;
+    }
+    a[href^="/channels/"] {
       transition: none !important;
     }
-    img {
-      image-rendering: auto;
+  `;
+
+  // Opt-in only (OFF by default) — strictly avoids profile cards, popouts, and Quests
+  const HIDE_NITRO_UPSELLS_CSS = `
+    a[href="/store"],
+    [data-list-item-id*="nitro"],
+    button[aria-label*="Send a gift" i] {
+      display: none !important;
     }
   `;
 
@@ -844,12 +1497,12 @@
   function applyPluginStyles() {
     ensureStyle("buffcord-base-css", BASE_CSS);
     ensureStyle(
-      "buffcord-strip-css",
-      isPluginOn("ultra_light_strip") ? ULTRA_LIGHT_STRIP_CSS : ""
-    );
-    ensureStyle(
       "buffcord-memsaver-css",
       isPluginOn("memory_saver") ? MEMORY_SAVER_CSS : ""
+    );
+    ensureStyle(
+      "buffcord-nitro-css",
+      isPluginOn("hide_nitro_upsells") ? HIDE_NITRO_UPSELLS_CSS : ""
     );
     ensureStyle(
       "buffcord-compact-css",
@@ -862,35 +1515,35 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 5. MemorySaver DOM Pruner + CallTimer + NoReplyMention + FavEmojiFirst
+  // 7. Safe Lightweight Maintenance (MemorySaver + CallTimer + NoReplyMention)
   // ---------------------------------------------------------------------------
   let callStartTime = null;
 
   function runLightweightMaintenance() {
     syncCallState();
 
-    // MemorySaver: cap rendered message DOM nodes + lazy-decode images
     if (isPluginOn("memory_saver")) {
       try {
         const scroller = document.querySelector('[data-list-id="chat-messages"]');
         if (scroller) {
           const items = scroller.querySelectorAll('li[id^="chat-messages-"]');
-          if (items.length > 160) {
-            const removeCount = items.length - 140;
+          if (items.length > 220) {
+            const removeCount = items.length - 180;
             for (let i = 0; i < removeCount; i++) {
               items[i].remove();
             }
           }
         }
-        document.querySelectorAll("img:not([data-bc-opt])").forEach((img) => {
-          img.setAttribute("data-bc-opt", "1");
-          img.decoding = "async";
-          img.loading = "lazy";
-        });
+        // Only apply async decoding to chat message attachments (never touch popout/profile assets)
+        if (scroller) {
+          scroller.querySelectorAll("img:not([data-bc-dec])").forEach((img) => {
+            img.setAttribute("data-bc-dec", "1");
+            img.decoding = "async";
+          });
+        }
       } catch (_) {}
     }
 
-    // CallTimer (Vencord-inspired)
     if (isPluginOn("call_timer")) {
       const statusEl = document.querySelector('[class*="rtcConnectionStatus"]');
       if (statusEl) {
@@ -914,7 +1567,6 @@
       }
     }
 
-    // NoReplyMention (Vencord-inspired): turn off auto-ping once per new reply bar
     if (isPluginOn("no_reply_mention")) {
       const mentionBtn = document.querySelector(
         '[class*="replyBar"] [role="switch"][aria-checked="true"]:not([data-bc-untoggled])'
@@ -927,7 +1579,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 6. BuffCord Top Bar, Account Switcher & Vencord-Style Settings Modal
+  // 8. Native Discord Topbar Controls, Account Menu & Discord-Style Settings
   // ---------------------------------------------------------------------------
   let activeModalTab = "plugins";
 
@@ -939,43 +1591,70 @@
       .replace(/"/g, "&quot;");
   }
 
-  function updateBarCallBadge(inCall) {
+  function updateCallBadge(inCall) {
     const badge = document.getElementById("bc-call-badge");
-    if (badge) {
-      badge.style.display = inCall ? "inline-flex" : "none";
-    }
+    if (badge) badge.style.display = inCall ? "inline-flex" : "none";
   }
+
+  function updateRamDisplay(totalMb, hostMb, wvMb, procs) {
+    const el = document.getElementById("bc-ram-pill");
+    if (!el) return;
+    el.textContent = totalMb + " MB";
+    el.title =
+      "Total RAM: " +
+      totalMb +
+      " MB (Host: " +
+      hostMb +
+      " MB, WebView2: " +
+      wvMb +
+      " MB across " +
+      procs +
+      " processes)";
+  }
+
+  const SVG_CHEVRON =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 9L12 15L18 9" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const SVG_POWER =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3V12M18.36 6.64A9 9 0 1 1 5.64 6.64" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+  const SVG_SLIDERS =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7H20M4 17H20M9 4V10M15 14V20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+  const SVG_CLOSE =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M18 6L6 18M6 6L18 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>';
+  const SVG_CHECK =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 13L9 17L19 7" stroke="#23a55a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const SVG_PLUS =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 5V19M5 12H19" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>';
+  const SVG_USERS =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M16 21V19C16 16.8 14.2 15 12 15H6C3.8 15 2 16.8 2 19V21M9 11A4 4 0 1 0 9 3A4 4 0 0 0 9 11ZM22 21V19C22 17.1 20.7 15.5 19 15.1M16 3.1A4 4 0 0 1 16 10.9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
   function mountBuffCordChrome() {
     if (!document.body) return;
-    if (document.getElementById("buffcord-topbar")) return;
+    if (document.getElementById("bc-top-left")) return;
 
-    const bar = document.createElement("div");
-    bar.id = "buffcord-topbar";
-    bar.innerHTML = `
-      <div class="bc-group">
-        <span class="bc-brand">
-          <span class="bc-bolt">⚡</span>
-          BuffCord <span class="bc-by">by Buffer</span>
-        </span>
-        <span class="bc-pill" id="bc-ram-pill" title="BuffCord Host RAM">RAM: -- MB</span>
-        <button class="bc-btn" id="bc-acc-trigger" title="Switch or Add Discord Accounts">
-          <span class="bc-acc-avatar" id="bc-cur-avatar">?</span>
-          <span id="bc-cur-name">Accounts</span>
-          <span>▾</span>
-        </button>
-      </div>
-      <div class="bc-group">
-        <span class="bc-pill call" id="bc-call-badge" style="display:none">🎙 Call-Safe Active</span>
-        <button class="bc-btn" id="bc-hibernate-btn" title="Strip everything to Game Mode Ping-Only right now">
-          🎮 Strip Now
-        </button>
-        <button class="bc-btn accent" id="bc-settings-btn" title="BuffCord Plugins &amp; Settings (Ctrl+Shift+B)">
-          ⚙ BuffCord
-        </button>
-      </div>
+    const topLeft = document.createElement("div");
+    topLeft.id = "bc-top-left";
+    topLeft.innerHTML = `
+      <button class="bc-nav-btn" id="bc-acc-trigger" title="Switch or add Discord accounts">
+        <span class="bc-avatar-mini" id="bc-cur-avatar">?</span>
+        <span id="bc-cur-name">Accounts</span>
+        ${SVG_CHEVRON}
+      </button>
+      <span class="bc-ram-readout" id="bc-ram-pill" title="Live BuffCord total RAM">-- MB</span>
     `;
-    document.body.appendChild(bar);
+    document.body.appendChild(topLeft);
+
+    const topRight = document.createElement("div");
+    topRight.id = "bc-top-right";
+    topRight.innerHTML = `
+      <span class="bc-call-chip" id="bc-call-badge"><span class="bc-call-dot"></span>Call-Safe</span>
+      <button class="bc-nav-icon-btn" id="bc-hibernate-btn" title="Strip to Game Mode now">
+        ${SVG_POWER}
+      </button>
+      <button class="bc-nav-icon-btn" id="bc-settings-btn" title="BuffCord Settings (Ctrl+Shift+B)">
+        ${SVG_SLIDERS}
+      </button>
+    `;
+    document.body.appendChild(topRight);
 
     const accMenu = document.createElement("div");
     accMenu.id = "buffcord-acc-menu";
@@ -985,26 +1664,32 @@
     backdrop.id = "buffcord-modal-backdrop";
     backdrop.innerHTML = `
       <div id="buffcord-modal">
-        <div class="bc-modal-header">
-          <div style="display:flex;align-items:center;gap:8px;font-weight:800;font-size:15px;">
-            <span style="width:22px;height:22px;border-radius:6px;background:linear-gradient(135deg,#5865f2,#38bdf8);display:inline-grid;place-items:center;font-size:13px;">⚡</span>
-            BuffCord Settings <span style="font-size:11px;color:#98a2b3;font-weight:600;">by Buffer • Vencord-Inspired</span>
+        <div class="bc-sidebar">
+          <div class="bc-sidebar-cat">BuffCord</div>
+          <button class="bc-tab active" data-tab="plugins">Plugins</button>
+          <button class="bc-tab" data-tab="gamemode">Game Mode</button>
+          <button class="bc-tab" data-tab="accounts">Accounts</button>
+          <button class="bc-tab" data-tab="quickcss">QuickCSS</button>
+          <button class="bc-tab" data-tab="about">About</button>
+          <div class="bc-sidebar-foot">
+            <div>BuffCord v<span id="bc-ver-label">2.1.0</span></div>
+            <div>Made by Buffer</div>
           </div>
-          <button class="bc-btn" id="bc-modal-close">✕ Close</button>
         </div>
-        <div class="bc-modal-tabs">
-          <button class="bc-tab active" data-tab="plugins">🧩 Plugins</button>
-          <button class="bc-tab" data-tab="gamemode">🎮 Game Mode</button>
-          <button class="bc-tab" data-tab="accounts">👥 Accounts</button>
-          <button class="bc-tab" data-tab="quickcss">🎨 QuickCSS</button>
-          <button class="bc-tab" data-tab="about">ℹ About</button>
+        <div class="bc-content-wrap">
+          <div class="bc-content-head">
+            <div class="bc-content-title" id="bc-modal-title">Plugins</div>
+            <button class="bc-esc-wrap" id="bc-modal-close" title="Close (Esc)">
+              <span class="bc-esc-circle">${SVG_CLOSE}</span>
+              <span class="bc-esc-label">ESC</span>
+            </button>
+          </div>
+          <div class="bc-modal-body" id="bc-modal-body"></div>
         </div>
-        <div class="bc-modal-body" id="bc-modal-body"></div>
       </div>
     `;
     document.body.appendChild(backdrop);
 
-    // Wiring events
     document.getElementById("bc-acc-trigger").addEventListener("click", (e) => {
       e.stopPropagation();
       accMenu.classList.toggle("open");
@@ -1012,7 +1697,8 @@
     });
 
     document.addEventListener("click", (e) => {
-      if (!accMenu.contains(e.target) && e.target.id !== "bc-acc-trigger") {
+      const trig = document.getElementById("bc-acc-trigger");
+      if (!accMenu.contains(e.target) && (!trig || !trig.contains(e.target))) {
         accMenu.classList.remove("open");
       }
     });
@@ -1043,7 +1729,6 @@
       });
     });
 
-    // Hotkey Ctrl+Shift+B toggles BuffCord Settings
     window.addEventListener("keydown", (e) => {
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
@@ -1052,17 +1737,30 @@
         } else {
           openSettingsModal();
         }
+      } else if (e.key === "Escape" && backdrop.classList.contains("open")) {
+        backdrop.classList.remove("open");
       }
+    });
+
+    document.addEventListener("fullscreenchange", () => {
+      document.documentElement.classList.toggle("bc-fullscreen", !!document.fullscreenElement);
     });
 
     renderTopBar();
   }
 
   function renderTopBar() {
-    const ramPill = document.getElementById("bc-ram-pill");
-    if (ramPill) {
-      ramPill.textContent = "Host RAM: " + (state.ram_mb || 0) + " MB";
+    if (state.ram) {
+      updateRamDisplay(
+        state.ram.total_mb || 0,
+        state.ram.host_mb || 0,
+        state.ram.webview_mb || 0,
+        state.ram.process_count || 1
+      );
     }
+    const ver = document.getElementById("bc-ver-label");
+    if (ver) ver.textContent = state.version || "2.1.0";
+
     const active = (state.accounts || []).find((a) => a.is_active);
     const nameEl = document.getElementById("bc-cur-name");
     const avEl = document.getElementById("bc-cur-avatar");
@@ -1070,25 +1768,25 @@
       if (active) {
         nameEl.textContent = active.display_name || active.username;
         if (active.avatar_url) {
-          avEl.innerHTML = `<img src="${esc(active.avatar_url)}" style="width:16px;height:16px;border-radius:50%;object-fit:cover;">`;
+          avEl.innerHTML = `<img src="${esc(active.avatar_url)}" alt="">`;
         } else {
           avEl.textContent = (active.display_name || active.username || "?")[0].toUpperCase();
         }
       } else {
-        nameEl.textContent = "Sign In / Accounts";
+        nameEl.textContent = "Sign In";
         avEl.textContent = "+";
       }
     }
-    updateBarCallBadge(lastReportedInCall || state.in_call);
+    updateCallBadge(lastReportedInCall || state.in_call);
   }
 
   function renderAccountMenu() {
     const menu = document.getElementById("buffcord-acc-menu");
     if (!menu) return;
     const accounts = state.accounts || [];
-    let html = `<div class="bc-menu-head">BuffCord Multi-Account Switcher</div>`;
+    let html = `<div class="bc-menu-head">Switch Account</div>`;
     if (!accounts.length) {
-      html += `<div style="padding:8px;font-size:12px;color:#949ba4;">Sign in to save your first Discord account.</div>`;
+      html += `<div style="padding:6px 8px;font-size:12px;color:#949ba4;">Sign in to save your first account.</div>`;
     } else {
       for (const acc of accounts) {
         const av = acc.avatar_url
@@ -1099,19 +1797,19 @@
             <div class="bc-acc-info">
               ${av}
               <div class="bc-acc-names">
-                <div class="bc-acc-dn">${esc(acc.display_name)} ${acc.is_active ? "✓" : ""}</div>
+                <div class="bc-acc-dn">${esc(acc.display_name)} ${acc.is_active ? SVG_CHECK : ""}</div>
                 <div class="bc-acc-un">@${esc(acc.username)}</div>
               </div>
             </div>
-            <button class="bc-del" data-del="${esc(acc.profile_id)}" title="Remove Account">✕</button>
+            <button class="bc-del" data-del="${esc(acc.profile_id)}" title="Remove Account">${SVG_CLOSE}</button>
           </div>
         `;
       }
     }
     html += `
       <div class="bc-sep"></div>
-      <button class="bc-menu-action" id="bc-menu-add">+ Add Discord Account</button>
-      <button class="bc-menu-action" id="bc-menu-launcher">🏠 Open Account Launcher</button>
+      <button class="bc-menu-action" id="bc-menu-add">${SVG_PLUS}<span>Add Discord Account</span></button>
+      <button class="bc-menu-action" id="bc-menu-launcher">${SVG_USERS}<span>Manage Accounts</span></button>
     `;
     menu.innerHTML = html;
 
@@ -1157,15 +1855,25 @@
     }
   }
 
+  const TAB_TITLES = {
+    plugins: "Plugins",
+    gamemode: "Game Mode",
+    accounts: "Accounts",
+    quickcss: "QuickCSS",
+    about: "About BuffCord",
+  };
+
   function renderModalTab() {
+    const titleEl = document.getElementById("bc-modal-title");
+    if (titleEl) titleEl.textContent = TAB_TITLES[activeModalTab] || "Settings";
     const body = document.getElementById("bc-modal-body");
     if (!body) return;
 
     if (activeModalTab === "plugins") {
       const catalog = state.plugin_catalog || [];
       body.innerHTML = `
-        <div style="font-size:12px;color:#98a2b3;margin-bottom:12px;">
-          Modular Vencord-inspired plugins built directly into BuffCord. Toggle any plugin live.
+        <div class="bc-section-desc">
+          Vencord-inspired modular plugins built natively into BuffCord. Every Discord feature including Quests, profile cards, and screen share stays intact.
         </div>
         <div class="bc-plugin-grid">
           ${catalog
@@ -1178,7 +1886,10 @@
                       <span class="bc-plugin-name">${esc(p.name)}</span>
                       <span class="bc-plugin-cat">${esc(p.category)}</span>
                     </div>
-                    <input type="checkbox" data-plugin="${esc(p.id)}" ${checked} style="width:16px;height:16px;accent-color:#5865f2;cursor:pointer;">
+                    <label class="bc-switch">
+                      <input type="checkbox" data-plugin="${esc(p.id)}" ${checked}>
+                      <span class="bc-slider"></span>
+                    </label>
                   </div>
                   <div class="bc-plugin-desc">${esc(p.description)}</div>
                 </div>
@@ -1202,64 +1913,95 @@
 
     if (activeModalTab === "gamemode") {
       const gm = (state.config && state.config.game_mode) || {};
+      const soundStatus = state.has_cached_discord_ping
+        ? "Official Discord ping sound cached"
+        : "Using Discord-style fallback (syncing official asset)";
       body.innerHTML = `
-        <div class="bc-gm-row">
+        <div class="bc-row">
           <div>
-            <label>Auto-Strip on Tab-Out (Game Mode Hibernate)</label>
-            <small>Destroys WebView2 when switching to a game (~6 MB RAM) — keeps pure-Rust ping notifications.</small>
+            <div class="bc-row-title">Auto-Strip on Tab-Out</div>
+            <div class="bc-row-sub">Suspends rendering to 0% CPU/GPU and trims physical RAM across BuffCord and WebView2 when switching to a game.</div>
           </div>
-          <input type="checkbox" id="gm-auto" ${gm.auto_hibernate ? "checked" : ""} style="width:17px;height:17px;accent-color:#5865f2;">
+          <label class="bc-switch">
+            <input type="checkbox" id="gm-auto" ${gm.auto_hibernate ? "checked" : ""}>
+            <span class="bc-slider"></span>
+          </label>
         </div>
-        <div class="bc-gm-row">
+        <div class="bc-row">
           <div>
-            <label>Tab-Out Strip Delay</label>
-            <small>Wait time after focusing another window before stripping WebView2.</small>
+            <div class="bc-row-title">Instant Resume (0.01s Restore)</div>
+            <div class="bc-row-sub">Uses WebView2 suspend and full working-set trim so returning to BuffCord is instant with zero reload. Turn off to destroy WebView2 completely.</div>
+          </div>
+          <label class="bc-switch">
+            <input type="checkbox" id="gm-instant" ${gm.instant_resume !== false ? "checked" : ""}>
+            <span class="bc-slider"></span>
+          </label>
+        </div>
+        <div class="bc-row">
+          <div>
+            <div class="bc-row-title">Tab-Out Strip Delay</div>
+            <div class="bc-row-sub">Wait time after losing window focus before entering Game Mode.</div>
           </div>
           <select class="bc-select" id="gm-delay">
             <option value="0" ${gm.hibernate_delay_ms === 0 ? "selected" : ""}>Instant (0s)</option>
-            <option value="1500" ${gm.hibernate_delay_ms === 1500 ? "selected" : ""}>1.5 seconds (Recommended)</option>
+            <option value="1500" ${gm.hibernate_delay_ms === 1500 ? "selected" : ""}>1.5 seconds</option>
             <option value="3000" ${gm.hibernate_delay_ms === 3000 ? "selected" : ""}>3 seconds</option>
             <option value="5000" ${gm.hibernate_delay_ms === 5000 ? "selected" : ""}>5 seconds</option>
           </select>
         </div>
-        <div class="bc-gm-row">
+        <div class="bc-row">
           <div>
-            <label>Close Button Minimizes to System Tray</label>
-            <small>Keeps BuffCord stripped in the tray so you never miss a ping.</small>
+            <div class="bc-row-title">Close Button Minimizes to Tray</div>
+            <div class="bc-row-sub">Keeps BuffCord stripped in the Windows system tray listening for pings.</div>
           </div>
-          <input type="checkbox" id="gm-tray" ${gm.close_to_tray ? "checked" : ""} style="width:17px;height:17px;accent-color:#5865f2;">
+          <label class="bc-switch">
+            <input type="checkbox" id="gm-tray" ${gm.close_to_tray ? "checked" : ""}>
+            <span class="bc-slider"></span>
+          </label>
         </div>
-        <div class="bc-gm-row">
+        <div class="bc-row">
           <div>
-            <label>Play Ping Sound in Game Mode</label>
-            <small>Plays BuffCord's built-in low-latency Rust audio chime when pinged.</small>
+            <div class="bc-row-title">Default Discord Ping Sound</div>
+            <div class="bc-row-sub">${esc(soundStatus)}</div>
           </div>
-          <input type="checkbox" id="gm-sound" ${gm.play_ping_sound ? "checked" : ""} style="width:17px;height:17px;accent-color:#5865f2;">
+          <label class="bc-switch">
+            <input type="checkbox" id="gm-sound" ${gm.play_ping_sound ? "checked" : ""}>
+            <span class="bc-slider"></span>
+          </label>
         </div>
-        <div class="bc-gm-row">
+        <div class="bc-row">
           <div>
-            <label>Show Windows Toast Notification on Ping</label>
-            <small>Displays who pinged you and a message preview via Windows Notifications.</small>
+            <div class="bc-row-title">Windows Toast Notification on Ping</div>
+            <div class="bc-row-sub">Shows who pinged you and a message preview while stripped.</div>
           </div>
-          <input type="checkbox" id="gm-toast" ${gm.show_toast_notifications ? "checked" : ""} style="width:17px;height:17px;accent-color:#5865f2;">
+          <label class="bc-switch">
+            <input type="checkbox" id="gm-toast" ${gm.show_toast_notifications ? "checked" : ""}>
+            <span class="bc-slider"></span>
+          </label>
         </div>
-        <div class="bc-gm-row">
+        <div class="bc-row">
           <div>
-            <label>Alert on @everyone / @here Mentions</label>
-            <small>Notify in Game Mode when someone uses @everyone or @here.</small>
+            <div class="bc-row-title">Alert on @everyone / @here</div>
+            <div class="bc-row-sub">Triggers Game Mode ping notifications for channel-wide mentions.</div>
           </div>
-          <input type="checkbox" id="gm-everyone" ${gm.alert_on_everyone ? "checked" : ""} style="width:17px;height:17px;accent-color:#5865f2;">
+          <label class="bc-switch">
+            <input type="checkbox" id="gm-everyone" ${gm.alert_on_everyone ? "checked" : ""}>
+            <span class="bc-slider"></span>
+          </label>
         </div>
-        <div class="bc-gm-row">
+        <div class="bc-row">
           <div>
-            <label>Flash Taskbar on Ping</label>
-            <small>Highlights BuffCord on your Windows taskbar when a ping arrives.</small>
+            <div class="bc-row-title">Flash Taskbar on Ping</div>
+            <div class="bc-row-sub">Highlights BuffCord on the Windows taskbar when a ping arrives.</div>
           </div>
-          <input type="checkbox" id="gm-flash" ${gm.flash_taskbar_on_ping ? "checked" : ""} style="width:17px;height:17px;accent-color:#5865f2;">
+          <label class="bc-switch">
+            <input type="checkbox" id="gm-flash" ${gm.flash_taskbar_on_ping ? "checked" : ""}>
+            <span class="bc-slider"></span>
+          </label>
         </div>
-        <div style="display:flex;gap:10px;margin-top:12px;">
-          <button class="bc-btn accent" id="gm-save">💾 Save Game Mode Settings</button>
-          <button class="bc-btn" id="gm-test">🔔 Test Ping Alert</button>
+        <div style="display:flex;gap:10px;margin-top:16px;">
+          <button class="bc-btn-primary" id="gm-save">Save Changes</button>
+          <button class="bc-btn-secondary" id="gm-test">Test Ping Sound</button>
         </div>
       `;
 
@@ -1267,6 +2009,7 @@
         sendIpc({
           type: "update_game_mode",
           auto_hibernate: document.getElementById("gm-auto").checked,
+          instant_resume: document.getElementById("gm-instant").checked,
           hibernate_delay_ms: parseInt(document.getElementById("gm-delay").value, 10) || 1500,
           close_to_tray: document.getElementById("gm-tray").checked,
           play_ping_sound: document.getElementById("gm-sound").checked,
@@ -1284,33 +2027,33 @@
     if (activeModalTab === "accounts") {
       const accounts = state.accounts || [];
       body.innerHTML = `
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-          <span style="font-size:12px;color:#98a2b3;">Each Discord account runs in its own isolated WebView2 profile with DPAPI-encrypted ping tokens.</span>
-          <button class="bc-btn accent" id="modal-add-acc">+ Add Account</button>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:12px;">
+          <span class="bc-section-desc" style="margin:0;">Isolated WebView2 profiles with Windows DPAPI-encrypted ping tokens.</span>
+          <button class="bc-btn-primary" id="modal-add-acc">Add Account</button>
         </div>
         ${
           accounts.length
             ? accounts
                 .map(
                   (acc) => `
-                <div class="bc-gm-row">
+                <div class="bc-row">
                   <div>
-                    <label>${esc(acc.display_name)} ${acc.is_active ? "(Active)" : ""}</label>
-                    <small>@${esc(acc.username)} • ${acc.has_ping_daemon_ready ? "Game Mode Ping Daemon Ready" : "Syncing session..."}</small>
+                    <div class="bc-row-title">${esc(acc.display_name)} ${acc.is_active ? "(Active)" : ""}</div>
+                    <div class="bc-row-sub">@${esc(acc.username)} &middot; ${acc.has_ping_daemon_ready ? "Ping daemon ready" : "Syncing session"}</div>
                   </div>
                   <div style="display:flex;gap:8px;">
                     ${
                       acc.is_active
                         ? ""
-                        : `<button class="bc-btn accent" data-mswitch="${esc(acc.profile_id)}">Switch</button>`
+                        : `<button class="bc-btn-primary" data-mswitch="${esc(acc.profile_id)}">Switch</button>`
                     }
-                    <button class="bc-btn" data-mdel="${esc(acc.profile_id)}" style="color:#ff8b8d;">Remove</button>
+                    <button class="bc-btn-danger" data-mdel="${esc(acc.profile_id)}">Remove</button>
                   </div>
                 </div>
               `
                 )
                 .join("")
-            : `<div style="color:#98a2b3;font-size:13px;padding:12px;">No saved accounts yet. Sign into Discord or click + Add Account.</div>`
+            : `<div class="bc-section-desc">No saved accounts yet. Sign into Discord or click Add Account.</div>`
         }
       `;
       document.getElementById("modal-add-acc").addEventListener("click", () => {
@@ -1333,14 +2076,14 @@
 
     if (activeModalTab === "quickcss") {
       body.innerHTML = `
-        <div style="font-size:12px;color:#98a2b3;margin-bottom:8px;">
-          Vencord-style QuickCSS — customize BuffCord's appearance with zero runtime overhead.
+        <div class="bc-section-desc">
+          Vencord-style QuickCSS. Changes apply immediately with zero overhead.
         </div>
-        <textarea class="bc-css-editor" id="bc-css-input" placeholder="/* Example: */\n/* :root { --brand-experiment: #38bdf8; } */">${esc(
+        <textarea class="bc-css-editor" id="bc-css-input" placeholder="/* Custom CSS */">${esc(
           (state.config && state.config.quick_css) || ""
         )}</textarea>
-        <div style="margin-top:10px;display:flex;gap:8px;">
-          <button class="bc-btn accent" id="bc-css-save">💾 Apply &amp; Save QuickCSS</button>
+        <div style="margin-top:12px;">
+          <button class="bc-btn-primary" id="bc-css-save">Apply &amp; Save</button>
         </div>
       `;
       document.getElementById("bc-css-save").addEventListener("click", () => {
@@ -1352,23 +2095,19 @@
       return;
     }
 
+    const r = state.ram || { total_mb: 0, host_mb: 0, webview_mb: 0, process_count: 1 };
     body.innerHTML = `
-      <div style="line-height:1.65;font-size:13px;color:#d0d5dd;">
-        <h3 style="color:#fff;margin-bottom:8px;">⚡ BuffCord v${esc(state.version)} — Made by Buffer</h3>
-        <p>Built in <strong>100% pure Rust</strong> for Windows gamers who refuse to let Discord eat 1 GB of RAM and ruin frametimes.</p>
-        <p style="margin-top:8px;">Inspired by <a href="https://github.com/Vendicated/Vencord" target="_blank" style="color:#38bdf8;">Vencord</a>'s clean, modular architecture and bloat-fighting ethos.</p>
-        <ul style="margin:10px 0 0 18px;color:#98a2b3;">
-          <li><strong>Full Game Mode Hibernate:</strong> Tears down WebView2 on tab-out (~6 MB pure-Rust Gateway ping daemon).</li>
-          <li><strong>Call-Safe Strip Mode:</strong> Keeps voice calls, video calls &amp; screen sharing running seamlessly while stripping chat paint.</li>
-          <li><strong>Multi-Account Vault:</strong> Isolated WebView2 profiles + Windows DPAPI-encrypted ping tokens.</li>
-          <li><strong>Zero Bloat, Full Essentials:</strong> Keeps Emojis, Edit Profile, DMs, Servers, Video &amp; Screen Sharing.</li>
-        </ul>
+      <div style="line-height:1.65;font-size:13px;color:#dbdee1;">
+        <div style="font-size:16px;font-weight:700;color:#f2f3f5;margin-bottom:8px;">BuffCord v${esc(state.version)} by Buffer</div>
+        <p>Pure-Rust Windows Discord client built for ultra-fast channel loading, low memory usage, and instant Game Mode suspend/resume.</p>
+        <p style="margin-top:8px;color:#b5bac1;">Current total footprint: <strong>${r.total_mb} MB</strong> (Host: ${r.host_mb} MB, WebView2: ${r.webview_mb} MB across ${r.process_count} processes).</p>
+        <p style="margin-top:8px;color:#b5bac1;">Inspired by <a href="https://github.com/Vendicated/Vencord" target="_blank" style="color:#00a8fc;text-decoration:none;">Vencord</a>.</p>
       </div>
     `;
   }
 
   // ---------------------------------------------------------------------------
-  // 7. Rust -> JS Callbacks
+  // 9. Rust -> JS Callbacks (Instant Suspend / Instant Resume / Live RAM)
   // ---------------------------------------------------------------------------
   window.__buffcordReceiveState = function (snapshot) {
     if (!snapshot) return;
@@ -1382,6 +2121,53 @@
     const menu = document.getElementById("buffcord-acc-menu");
     if (menu && menu.classList.contains("open")) {
       renderAccountMenu();
+    }
+    if (!state.has_cached_discord_ping) {
+      setTimeout(captureOfficialDiscordPing, 2500);
+    }
+  };
+
+  window.__buffcordUpdateRam = function (totalMb, hostMb, wvMb, procs) {
+    state.ram = {
+      total_mb: totalMb,
+      host_mb: hostMb,
+      webview_mb: wvMb,
+      process_count: procs,
+    };
+    updateRamDisplay(totalMb, hostMb, wvMb, procs);
+  };
+
+  window.__buffcordPrepareSuspend = function () {
+    // Pause autoplay media loops cleanly before Chromium TrySuspend
+    try {
+      document.querySelectorAll("video").forEach((v) => {
+        if (!v.paused && !v.srcObject) {
+          v.setAttribute("data-bc-paused", "1");
+          v.pause();
+        }
+      });
+    } catch (_) {}
+  };
+
+  window.__buffcordOnResume = function (pingPath) {
+    try {
+      document.querySelectorAll("video[data-bc-paused]").forEach((v) => {
+        v.removeAttribute("data-bc-paused");
+        v.play().catch(() => {});
+      });
+    } catch (_) {}
+
+    // Instant in-page SPA channel jump if a ping arrived while suspended (zero page reload!)
+    if (pingPath && typeof pingPath === "string" && location.pathname !== pingPath) {
+      try {
+        const directLink = document.querySelector('a[href="' + pingPath + '"]');
+        if (directLink) {
+          directLink.click();
+          return;
+        }
+        window.history.pushState(null, "", pingPath);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      } catch (_) {}
     }
   };
 
@@ -1406,15 +2192,11 @@
     boot();
   }
 
-  // Periodic lightweight maintenance (every 1.5s) + RAM refresh (every 8s)
+  // Lightweight maintenance tick (RAM updates come directly from Rust every 2s via __buffcordUpdateRam)
   setInterval(() => {
-    if (!document.getElementById("buffcord-topbar") && document.body) {
+    if (!document.getElementById("bc-top-left") && document.body) {
       mountBuffCordChrome();
     }
     runLightweightMaintenance();
   }, 1500);
-
-  setInterval(() => {
-    sendIpc({ type: "get_state" });
-  }, 8000);
 })();

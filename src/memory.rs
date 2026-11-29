@@ -1,10 +1,23 @@
-//! Native Windows memory optimization, working-set trimming, RAM telemetry,
-//! single-instance mutex, and foreground/dialog ownership checks.
+//! Native Windows memory optimization, real process-tree RAM telemetry (BC.exe + all child
+//! WebView2 processes), working-set trimming across the entire process tree, single-instance
+//! mutex, and foreground/dialog ownership checks.
 
+use serde::Serialize;
+#[cfg(target_os = "windows")]
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(target_os = "windows")]
 use std::ffi::OsStr;
 #[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
+
+/// Real-time memory footprint across BuffCord (`BC.exe`) and all of its child WebView2 processes.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct MemoryStats {
+    pub total_mb: u64,
+    pub host_mb: u64,
+    pub webview_mb: u64,
+    pub process_count: u32,
+}
 
 /// Holds the Windows named mutex handle for single-instance enforcement.
 pub struct SingleInstanceGuard {
@@ -39,11 +52,10 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = windows::Win32::Foundation::CloseHandle(handle);
-            // Attempt to restore any running BuffCord window
             for title in [
-                "BuffCord — by Buffer",
-                "BuffCord — Game Mode (Stripped • Listening for Pings)",
-                "BuffCord — Call-Safe Game Mode",
+                "BuffCord",
+                "BuffCord - Game Mode (Listening for Pings)",
+                "BuffCord - Call-Safe Mode",
             ] {
                 let wtitle = wide_null(title);
                 if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(wtitle.as_ptr())) {
@@ -63,51 +75,200 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard {})
 }
 
-/// Aggressively releases unused physical RAM pages from the BuffCord host process.
+/// Collects BuffCord's own PID plus every child/descendant process PID (including all
+/// `msedgewebview2.exe` browser, renderer, GPU, network, audio, and utility processes
+/// belonging to BuffCord's WebView2 instance).
 #[cfg(target_os = "windows")]
-pub fn trim_working_set() {
-    use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-    use windows::Win32::System::Threading::GetCurrentProcess;
+fn collect_process_tree_pids(webview_browser_pid: Option<u32>) -> (u32, Vec<u32>) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
 
     unsafe {
-        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    children_map
+                        .entry(entry.th32ParentProcessID)
+                        .or_default()
+                        .push(entry.th32ProcessID);
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(self_pid);
+    queue.push_back(self_pid);
+
+    if let Some(wv_pid) = webview_browser_pid {
+        if wv_pid != 0 && visited.insert(wv_pid) {
+            queue.push_back(wv_pid);
+        }
+    }
+
+    while let Some(pid) = queue.pop_front() {
+        if let Some(kids) = children_map.get(&pid) {
+            for &kid in kids {
+                if kid != 0 && visited.insert(kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+
+    let mut pids: Vec<u32> = visited.into_iter().collect();
+    pids.sort_unstable();
+    (self_pid, pids)
+}
+
+#[cfg(target_os = "windows")]
+fn process_memory_bytes(pid: u32, self_pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
+
+    unsafe {
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        counters.cb = cb;
+
+        let ok = if pid == self_pid {
+            K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+                cb,
+            )
+            .as_bool()
+        } else if let Ok(handle) =
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid)
+        {
+            let res = K32GetProcessMemoryInfo(
+                handle,
+                (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+                cb,
+            )
+            .as_bool();
+            let _ = CloseHandle(handle);
+            res
+        } else {
+            false
+        };
+
+        if !ok {
+            return None;
+        }
+
+        // Physical resident private-bounded working set: avoids double-counting shared DLLs
+        // across multi-process WebView2 helpers and drops immediately after K32EmptyWorkingSet.
+        let ws = counters.WorkingSetSize as u64;
+        let priv_bytes = counters.PrivateUsage as u64;
+        if priv_bytes > 0 {
+            Some(ws.min(priv_bytes))
+        } else {
+            Some(ws)
+        }
+    }
+}
+
+/// Measures the true live RAM footprint across `BC.exe` AND all of its child WebView2 processes.
+#[cfg(target_os = "windows")]
+pub fn measure_memory(webview_browser_pid: Option<u32>) -> MemoryStats {
+    let (self_pid, pids) = collect_process_tree_pids(webview_browser_pid);
+    let mut host_bytes: u64 = 0;
+    let mut webview_bytes: u64 = 0;
+    let mut count: u32 = 0;
+
+    for pid in pids {
+        if let Some(bytes) = process_memory_bytes(pid, self_pid) {
+            count = count.saturating_add(1);
+            if pid == self_pid {
+                host_bytes = host_bytes.saturating_add(bytes);
+            } else {
+                webview_bytes = webview_bytes.saturating_add(bytes);
+            }
+        }
+    }
+
+    let to_mb = |b: u64| (b + 524_288) / (1024 * 1024);
+    let host_mb = to_mb(host_bytes);
+    let webview_mb = to_mb(webview_bytes);
+    let total_mb = to_mb(host_bytes.saturating_add(webview_bytes));
+
+    MemoryStats {
+        total_mb,
+        host_mb,
+        webview_mb,
+        process_count: count.max(1),
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn trim_working_set() {}
+pub fn measure_memory(_webview_browser_pid: Option<u32>) -> MemoryStats {
+    MemoryStats::default()
+}
 
-/// Returns the current resident working set size of `BC.exe` in megabytes (rounded).
+/// Aggressively releases unused physical RAM pages from `BC.exe` AND every child WebView2
+/// process in BuffCord's process tree.
 #[cfg(target_os = "windows")]
-pub fn current_memory_mb() -> u64 {
-    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows::Win32::System::Threading::GetCurrentProcess;
+pub fn trim_process_tree(webview_browser_pid: Option<u32>) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    };
+
+    let (self_pid, pids) = collect_process_tree_pids(webview_browser_pid);
 
     unsafe {
-        let mut counters = PROCESS_MEMORY_COUNTERS::default();
-        let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-        counters.cb = cb;
-        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, cb).as_bool() {
-            (counters.WorkingSetSize as u64) / (1024 * 1024)
-        } else {
-            0
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        for pid in pids {
+            if pid == self_pid {
+                continue;
+            }
+            if let Ok(handle) = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
+                false,
+                pid,
+            ) {
+                let _ = K32EmptyWorkingSet(handle);
+                let _ = CloseHandle(handle);
+            }
         }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn current_memory_mb() -> u64 {
-    0
-}
+pub fn trim_process_tree(_webview_browser_pid: Option<u32>) {}
 
 /// Checks whether the current Windows foreground window belongs to BuffCord or a
-/// native dialog owned by BuffCord (e.g., file upload picker for profile avatar /
-/// attachments, or WebView2 screen-share picker dialog).
-/// Prevents accidental Game Mode hibernation while picking files or screens!
+/// native dialog owned by BuffCord (e.g. file upload picker, avatar picker, or
+/// WebView2 screen-share picker dialog).
 #[cfg(target_os = "windows")]
-pub fn is_foreground_owned_by_buffcord(main_hwnd: isize) -> bool {
+pub fn is_foreground_owned_by_buffcord(
+    main_hwnd: isize,
+    webview_browser_pid: Option<u32>,
+) -> bool {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, GA_ROOTOWNER,
         GW_OWNER,
@@ -123,10 +284,10 @@ pub fn is_foreground_owned_by_buffcord(main_hwnd: isize) -> bool {
             return true;
         }
 
-        let our_pid = GetCurrentProcessId();
+        let (_self_pid, tree_pids) = collect_process_tree_pids(webview_browser_pid);
         let mut fg_pid: u32 = 0;
         GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-        if fg_pid == our_pid {
+        if tree_pids.contains(&fg_pid) {
             return true;
         }
 
@@ -136,7 +297,7 @@ pub fn is_foreground_owned_by_buffcord(main_hwnd: isize) -> bool {
             }
             let mut owner_pid: u32 = 0;
             GetWindowThreadProcessId(owner, Some(&mut owner_pid));
-            if owner_pid == our_pid {
+            if tree_pids.contains(&owner_pid) {
                 return true;
             }
         }
@@ -147,7 +308,10 @@ pub fn is_foreground_owned_by_buffcord(main_hwnd: isize) -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn is_foreground_owned_by_buffcord(_main_hwnd: isize) -> bool {
+pub fn is_foreground_owned_by_buffcord(
+    _main_hwnd: isize,
+    _webview_browser_pid: Option<u32>,
+) -> bool {
     false
 }
 

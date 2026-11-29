@@ -1,60 +1,133 @@
-//! Native Windows ping notification sound (synthesized PCM WAV in pure Rust via Win32 PlaySoundW)
-//! and Windows 10/11 Toast notification via WinRT with BuffCord's HKCU AppUserModelID.
+//! Native Windows ping notification audio (supports cached official default Discord `message1`
+//! WAV + faithful pure-Rust Discord-style marimba pop fallback via Win32 `PlaySoundW`) and
+//! Windows 10/11 Toast notifications via WinRT with BuffCord's HKCU AppUserModelID.
 
-use std::path::Path;
-#[cfg(target_os = "windows")]
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const APP_USER_MODEL_ID: &str = "Buffer.BuffCord";
+const MAX_CACHED_WAV_BYTES: usize = 512 * 1024;
 
-/// Synthesizes a crisp, pleasant, Discord-inspired two-tone notification chime (PCM 16-bit mono, 44.1 kHz).
-/// Zero external audio files and zero heavy audio decoder dependencies.
+/// Static immovable buffer holding the captured official Discord default ping WAV (if present).
+static DISCORD_PING_WAV_U16: OnceLock<Vec<u16>> = OnceLock::new();
+/// Static immovable buffer holding our pure-Rust Discord-style fallback ping WAV.
+#[cfg(target_os = "windows")]
+static FALLBACK_PING_WAV_U16: OnceLock<Vec<u16>> = OnceLock::new();
+
+pub fn cached_ping_wav_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("sounds").join("discord_ping.wav")
+}
+
+/// Validates that `bytes` is a plausible RIFF/WAVE audio file within a safe size bound.
+pub fn is_valid_wav_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 128
+        && bytes.len() <= MAX_CACHED_WAV_BYTES
+        && &bytes[0..4] == b"RIFF"
+        && &bytes[8..12] == b"WAVE"
+}
+
+fn wav_bytes_to_u16(bytes: &[u8]) -> Vec<u16> {
+    let mut padded = bytes.to_vec();
+    if (padded.len() & 1) != 0 {
+        padded.push(0);
+    }
+    padded
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect()
+}
+
+/// Loads previously cached official Discord ping WAV into static memory at startup.
+pub fn init_cached_ping_sound(data_dir: &Path) {
+    let path = cached_ping_wav_path(data_dir);
+    if let Ok(bytes) = std::fs::read(&path) {
+        if is_valid_wav_bytes(&bytes) {
+            let _ = DISCORD_PING_WAV_U16.set(wav_bytes_to_u16(&bytes));
+        }
+    }
+}
+
+/// Saves the captured official Discord `message1` WAV to disk and loads it for immediate playback.
+pub fn save_and_load_discord_ping_wav(data_dir: &Path, wav_bytes: &[u8]) -> bool {
+    if !is_valid_wav_bytes(wav_bytes) {
+        return false;
+    }
+    let path = cached_ping_wav_path(data_dir);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&path, wav_bytes).is_err() {
+        return false;
+    }
+    let _ = DISCORD_PING_WAV_U16.set(wav_bytes_to_u16(wav_bytes));
+    true
+}
+
+/// Returns true if Discord's official `message1` ping sound is already cached in memory.
+pub fn has_cached_discord_ping() -> bool {
+    DISCORD_PING_WAV_U16.get().is_some()
+}
+
+/// Synthesizes a faithful warm woody two-tap marimba/kalimba notification pop matching
+/// Discord's iconic default `message1` ping timbre (PCM 16-bit mono, 44.1 kHz).
+/// Used as an instant zero-dependency fallback until Discord's `message1` asset is cached.
 pub fn synthesize_ping_wav_bytes() -> Vec<u8> {
     const SAMPLE_RATE: u32 = 44_100;
-    const DURATION_MS: u32 = 240;
+    const DURATION_MS: u32 = 290;
     let total_samples = (SAMPLE_RATE * DURATION_MS / 1000) as usize;
     let data_bytes = (total_samples * 2) as u32;
 
     let mut wav = Vec::with_capacity(44 + data_bytes as usize);
-    // RIFF header
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
     wav.extend_from_slice(b"WAVE");
-    // fmt chunk
     wav.extend_from_slice(b"fmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
-    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
     wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // byte rate
-    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
-    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-    // data chunk
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_bytes.to_le_bytes());
 
-    let split_sample = (SAMPLE_RATE * 95 / 1000) as usize; // Note 1 -> Note 2 at 95ms
-    let two_pi = std::f32::consts::TAU;
+    // Two overlapping percussive marimba taps (~105ms apart):
+    // Tap 1: warm D#5 / E5 woody pop (~622 Hz) with pitch drop transient
+    // Tap 2: crisp A#5 / B5 woody pop (~932 Hz) with warm resonant tail
+    let tap2_offset = (SAMPLE_RATE * 105 / 1000) as usize;
+    let tau = std::f32::consts::TAU;
+
+    let marimba_tap = |local_t: f32, base_hz: f32, decay_rate: f32, gain: f32| -> f32 {
+        if local_t < 0.0 {
+            return 0.0;
+        }
+        let attack = (local_t / 0.0028).min(1.0);
+        let body_env = (-local_t * decay_rate).exp();
+        let woody_env = (-local_t * 68.0).exp();
+        // Subtle pitch bend on initial mallet strike
+        let strike_pitch = base_hz * (1.0 + 0.035 * (-local_t * 95.0).exp());
+        let fundamental = (tau * strike_pitch * local_t).sin();
+        // Marimba overtone (~3.98x fundamental) gives the authentic hollow wood-pop character
+        let overtone = (tau * (base_hz * 3.98) * local_t).sin() * 0.24 * woody_env;
+        let warm_second = (tau * (base_hz * 2.0) * local_t).sin() * 0.10 * (-local_t * 36.0).exp();
+        (fundamental * 0.82 * body_env + overtone + warm_second) * attack * gain
+    };
 
     for i in 0..total_samples {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        let sample = if i < split_sample {
-            // Warm G5 (783.99 Hz) + subtle octave harmonic
-            let local_t = i as f32 / SAMPLE_RATE as f32;
-            let attack = (local_t / 0.006).min(1.0);
-            let decay = (-local_t * 18.0).exp();
-            let tone = (two_pi * 783.99 * t).sin() * 0.72 + (two_pi * 1567.98 * t).sin() * 0.16;
-            tone * attack * decay * 0.55
+        let t1 = i as f32 / SAMPLE_RATE as f32;
+        let t2 = if i >= tap2_offset {
+            (i - tap2_offset) as f32 / SAMPLE_RATE as f32
         } else {
-            // Crisp C6 (1046.50 Hz) + harmonic shimmer
-            let local_t = (i - split_sample) as f32 / SAMPLE_RATE as f32;
-            let attack = (local_t / 0.005).min(1.0);
-            let decay = (-local_t * 15.0).exp();
-            let tone = (two_pi * 1046.50 * t).sin() * 0.75 + (two_pi * 2093.0 * t).sin() * 0.14;
-            tone * attack * decay * 0.62
+            -1.0
         };
 
-        let pcm = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        let s1 = marimba_tap(t1, 622.25, 22.0, 0.56);
+        let s2 = marimba_tap(t2, 932.33, 16.5, 0.68);
+        let sample = (s1 + s2).clamp(-1.0, 1.0);
+        let pcm = (sample * i16::MAX as f32) as i16;
         wav.extend_from_slice(&pcm.to_le_bytes());
     }
 
@@ -75,7 +148,7 @@ pub fn register_windows_toast_aumid(data_dir: &Path) {
         let reg_path = format!("Software\\Classes\\AppUserModelId\\{APP_USER_MODEL_ID}");
         if let Ok(key) = windows_registry::CURRENT_USER.create(&reg_path) {
             let _ = key.set_string("DisplayName", "BuffCord");
-            let _ = key.set_string("IconBackgroundColor", "FF111214");
+            let _ = key.set_string("IconBackgroundColor", "FF1E1F22");
             if let Some(icon_str) = icon_path.to_str() {
                 let _ = key.set_string("IconUri", icon_str);
             }
@@ -83,25 +156,18 @@ pub fn register_windows_toast_aumid(data_dir: &Path) {
     }
 }
 
-/// Plays the built-in BuffCord ping chime asynchronously using Win32 `PlaySoundW`.
+/// Plays the cached official Discord default ping sound (or fallback synthesis) asynchronously
+/// via Win32 `PlaySoundW`.
 #[cfg(target_os = "windows")]
 pub fn play_ping_sound() {
     use windows::core::PCWSTR;
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 
-    static PING_WAV_U16: OnceLock<Vec<u16>> = OnceLock::new();
-    let wav_u16 = PING_WAV_U16.get_or_init(|| {
-        let mut bytes = synthesize_ping_wav_bytes();
-        if (bytes.len() & 1) != 0 {
-            bytes.push(0);
-        }
-        bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c))
-            .collect()
-    });
+    let wav_u16: &[u16] = if let Some(cached) = DISCORD_PING_WAV_U16.get() {
+        cached
+    } else {
+        FALLBACK_PING_WAV_U16.get_or_init(|| wav_bytes_to_u16(&synthesize_ping_wav_bytes()))
+    };
 
     unsafe {
         let _ = PlaySoundW(
@@ -116,7 +182,7 @@ pub fn play_ping_sound() {
 pub fn play_ping_sound() {}
 
 /// Displays a native Windows Toast notification for an incoming Discord ping.
-/// Uses silent toast mode because BuffCord plays its own instant chime via `play_ping_sound`.
+/// Uses silent toast mode because BuffCord plays the Discord ping sound via `play_ping_sound`.
 #[cfg(target_os = "windows")]
 pub fn show_ping_toast(title: &str, body: &str, data_dir: &Path) {
     use tauri_winrt_notification::{Duration, IconCrop, Toast};
@@ -125,7 +191,7 @@ pub fn show_ping_toast(title: &str, body: &str, data_dir: &Path) {
     let mut toast = Toast::new(APP_USER_MODEL_ID)
         .title(title)
         .text1(body)
-        .text2("Click BuffCord to jump right back in")
+        .text2("Click BuffCord to jump straight to this message")
         .sound(None)
         .duration(Duration::Short);
 
@@ -134,9 +200,8 @@ pub fn show_ping_toast(title: &str, body: &str, data_dir: &Path) {
     }
 
     if toast.show().is_err() {
-        // Fallback to standard PowerShell AppID if AUMID registration is restricted
         let _ = Toast::new(Toast::POWERSHELL_APP_ID)
-            .title(&format!("BuffCord — {title}"))
+            .title(&format!("BuffCord - {title}"))
             .text1(body)
             .sound(None)
             .duration(Duration::Short)
@@ -154,13 +219,9 @@ mod tests {
     #[test]
     fn generates_valid_pcm_wav_header() {
         let wav = synthesize_ping_wav_bytes();
-        assert!(wav.len() > 1000);
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
+        assert!(is_valid_wav_bytes(&wav));
         assert_eq!(&wav[12..16], b"fmt ");
         assert_eq!(&wav[36..40], b"data");
-        // Verify non-silent waveform
-        let has_nonzero_pcm = wav[44..].iter().any(|&b| b != 0);
-        assert!(has_nonzero_pcm);
+        assert!(wav[44..].iter().any(|&b| b != 0));
     }
 }
