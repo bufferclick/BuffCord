@@ -1,0 +1,135 @@
+//! Persistent BuffCord configuration stored in `%LOCALAPPDATA%\BuffCord\config.json`.
+
+use crate::plugins::{default_plugin_states, BUILTIN_PLUGINS};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameModeConfig {
+    /// Automatically strip/hibernate WebView2 when switching to a game or another window.
+    pub auto_hibernate: bool,
+    /// Delay in milliseconds after losing focus before hibernating (prevents flicker on quick clicks).
+    pub hibernate_delay_ms: u64,
+    /// Minimize to Windows System Tray and hibernate when clicking the Close (X) button.
+    pub close_to_tray: bool,
+    /// Play built-in Rust ping chime sound when pinged in Game Mode.
+    pub play_ping_sound: bool,
+    /// Show native Windows Toast notification when pinged in Game Mode.
+    pub show_toast_notifications: bool,
+    /// Also alert on `@everyone` / `@here` mentions while in Game Mode.
+    pub alert_on_everyone: bool,
+    /// Flash the Windows taskbar entry when pinged in Game Mode.
+    pub flash_taskbar_on_ping: bool,
+}
+
+impl Default for GameModeConfig {
+    fn default() -> Self {
+        Self {
+            auto_hibernate: true,
+            hibernate_delay_ms: 1500,
+            close_to_tray: true,
+            play_ping_sound: true,
+            show_toast_notifications: true,
+            alert_on_everyone: true,
+            flash_taskbar_on_ping: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuffCordConfig {
+    pub game_mode: GameModeConfig,
+    /// Map of plugin id -> enabled state.
+    pub plugins: BTreeMap<String, bool>,
+    /// Vencord-style QuickCSS snippet injected when the `quick_css` plugin is enabled.
+    pub quick_css: String,
+    /// Last saved window dimensions.
+    pub window_width: u32,
+    pub window_height: u32,
+}
+
+impl Default for BuffCordConfig {
+    fn default() -> Self {
+        Self {
+            game_mode: GameModeConfig::default(),
+            plugins: default_plugin_states(),
+            quick_css: String::new(),
+            window_width: 1180,
+            window_height: 760,
+        }
+    }
+}
+
+impl BuffCordConfig {
+    pub fn load_from(dir: &Path) -> Self {
+        let path = dir.join("config.json");
+        let mut cfg = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<BuffCordConfig>(&s).ok())
+            .unwrap_or_default();
+
+        // Backfill any newly added built-in plugins on upgrades
+        for p in BUILTIN_PLUGINS {
+            cfg.plugins
+                .entry(p.id.to_string())
+                .or_insert(p.default_enabled);
+        }
+        cfg
+    }
+
+    pub fn save_to(&self, dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| format!("Create config dir failed: {e}"))?;
+        let path = dir.join("config.json");
+        let json =
+            serde_json::to_string_pretty(self).map_err(|e| format!("Serialize config: {e}"))?;
+        fs::write(&path, json).map_err(|e| format!("Write config failed: {e}"))
+    }
+
+    pub fn is_plugin_enabled(&self, id: &str) -> bool {
+        self.plugins.get(id).copied().unwrap_or(false)
+    }
+
+    pub fn should_auto_hibernate(&self) -> bool {
+        self.game_mode.auto_hibernate && self.is_plugin_enabled("game_mode_hibernate")
+    }
+}
+
+/// Root BuffCord data folder: `%LOCALAPPDATA%\BuffCord` on Windows.
+pub fn data_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("BuffCord");
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        return PathBuf::from(home).join(".buffcord");
+    }
+    PathBuf::from("buffcord_data")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_roundtrip_and_backfill() {
+        let tmp = std::env::temp_dir().join("buffcord_cfg_test");
+        let _ = fs::remove_dir_all(&tmp);
+
+        let mut cfg = BuffCordConfig::default();
+        cfg.game_mode.hibernate_delay_ms = 2500;
+        cfg.plugins.insert("silent_typing".to_string(), true);
+        cfg.quick_css = "body { opacity: 0.99; }".to_string();
+        cfg.save_to(&tmp).unwrap();
+
+        let loaded = BuffCordConfig::load_from(&tmp);
+        assert_eq!(loaded.game_mode.hibernate_delay_ms, 2500);
+        assert!(loaded.is_plugin_enabled("silent_typing"));
+        assert!(loaded.is_plugin_enabled("ultra_light_strip"));
+        assert_eq!(loaded.quick_css, "body { opacity: 0.99; }");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

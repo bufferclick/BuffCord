@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BuffCord — by Buffer</title>
+<style>
+  :root {
+    --bg: #0e1013;
+    --panel: #16191f;
+    --panel-2: #1d212a;
+    --border: #2a2f3c;
+    --text: #f2f4f8;
+    --muted: #98a2b3;
+    --brand: #5865f2;
+    --brand-hover: #4752c4;
+    --cyan: #38bdf8;
+    --green: #23a55a;
+    --red: #f23f42;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(circle at 20% 0%, #1a2138 0%, var(--bg) 52%);
+    color: var(--text);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 28px;
+    user-select: none;
+  }
+  .shell {
+    width: 100%;
+    max-width: 760px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 28px 30px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 22px;
+  }
+  .brand-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .logo-badge {
+    width: 48px;
+    height: 48px;
+    border-radius: 13px;
+    background: linear-gradient(135deg, var(--brand), var(--cyan));
+    display: grid;
+    place-items: center;
+    font-size: 24px;
+    font-weight: 800;
+    color: #fff;
+    box-shadow: 0 8px 22px rgba(88, 101, 242, 0.35);
+  }
+  h1 {
+    font-size: 23px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+  }
+  .subtitle {
+    color: var(--muted);
+    font-size: 13px;
+    margin-top: 2px;
+  }
+  .pills {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--cyan);
+  }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+    margin-bottom: 22px;
+  }
+  .stat {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .stat strong {
+    display: block;
+    font-size: 14px;
+    color: var(--text);
+    margin-bottom: 3px;
+  }
+  .stat span {
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.35;
+  }
+  .section-title {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    font-weight: 700;
+    margin-bottom: 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .accounts {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 18px;
+  }
+  .account-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .account-card:hover {
+    border-color: var(--brand);
+    background: #222733;
+  }
+  .acc-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+  .avatar {
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, var(--brand), var(--cyan));
+    display: grid;
+    place-items: center;
+    font-weight: 700;
+    font-size: 15px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .avatar img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .acc-meta {
+    min-width: 0;
+  }
+  .acc-name {
+    font-weight: 700;
+    font-size: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .acc-sub {
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .dot-ready {
+    color: var(--green);
+    font-weight: 600;
+  }
+  .acc-actions {
+    display: flex;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .btn {
+    border: none;
+    border-radius: 8px;
+    padding: 10px 16px;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    color: #fff;
+    background: var(--brand);
+    transition: background 0.15s ease, transform 0.08s ease;
+  }
+  .btn:hover { background: var(--brand-hover); }
+  .btn:active { transform: translateY(1px); }
+  .btn-primary-lg {
+    width: 100%;
+    padding: 13px 20px;
+    font-size: 15px;
+    background: linear-gradient(135deg, var(--brand), #3b82f6);
+  }
+  .btn-primary-lg:hover { filter: brightness(1.08); }
+  .btn-ghost {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 8px 12px;
+    font-size: 12px;
+  }
+  .btn-ghost:hover { border-color: var(--cyan); background: #232836; }
+  .btn-danger {
+    background: rgba(242, 63, 66, 0.14);
+    border: 1px solid rgba(242, 63, 66, 0.35);
+    color: #ff8b8d;
+    padding: 8px 11px;
+    font-size: 12px;
+  }
+  .btn-danger:hover { background: var(--red); color: #fff; }
+  .empty {
+    background: var(--panel-2);
+    border: 1px dashed var(--border);
+    border-radius: 10px;
+    padding: 18px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 13px;
+    margin-bottom: 16px;
+  }
+  .footer {
+    margin-top: 18px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    color: var(--text);
+    font-weight: 600;
+  }
+  input[type="checkbox"] {
+    accent-color: var(--brand);
+    width: 15px;
+    height: 15px;
+    cursor: pointer;
+  }
+  .foot-actions {
+    display: flex;
+    gap: 8px;
+  }
+</style>
+</head>
+<body>
+  <div class="shell">
+    <div class="header">
+      <div class="brand-row">
+        <div class="logo-badge">⚡</div>
+        <div>
+          <h1>BuffCord</h1>
+          <div class="subtitle">Extremely Lightweight Discord Client • Made by <strong>Buffer</strong> • Inspired by Vencord</div>
+        </div>
+      </div>
+      <div class="pills">
+        <span class="pill" id="versionPill">Rust Native</span>
+        <span class="pill" id="ramPill">RAM: -- MB</span>
+      </div>
+    </div>
+
+    <div class="stats">
+      <div class="stat">
+        <strong>🎮 Game Mode Strip</strong>
+        <span>Destroys WebView on tab-out (~6 MB RAM) — keeps instant Rust ping alerts.</span>
+      </div>
+      <div class="stat">
+        <strong>🧹 Zero Bloat</strong>
+        <span>Removes Nitro upsells, Shop, Quests, telemetry &amp; Sentry tracking.</span>
+      </div>
+      <div class="stat">
+        <strong>🎥 Essentials Kept</strong>
+        <span>Emojis, Edit Profile, Multi-Accounts, Video Calling &amp; Screen Share work.</span>
+      </div>
+    </div>
+
+    <div class="section-title">
+      <span>Saved Discord Accounts</span>
+      <span id="accCount">0 accounts</span>
+    </div>
+
+    <div id="accountsWrap" class="accounts"></div>
+
+    <button class="btn btn-primary-lg" id="addAccountBtn">
+      + Login with Discord
+    </button>
+
+    <div class="footer">
+      <label class="toggle-row">
+        <input type="checkbox" id="autoHibernateChk" checked>
+        Auto-Strip to Ping-Only Mode when switching to a game
+      </label>
+      <div class="foot-actions">
+        <button class="btn btn-ghost" id="testPingBtn">🔔 Test Ping</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+  let currentState = null;
+
+  function sendIpc(payload) {
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(payload));
+    }
+  }
+
+  function esc(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function renderState(state) {
+    currentState = state;
+    document.getElementById("versionPill").textContent = "Rust v" + (state.version || "2.0.0");
+    document.getElementById("ramPill").textContent = "RAM: " + (state.ram_mb || 0) + " MB";
+
+    const accounts = state.accounts || [];
+    document.getElementById("accCount").textContent =
+      accounts.length === 1 ? "1 account" : accounts.length + " accounts";
+
+    const chk = document.getElementById("autoHibernateChk");
+    if (state.config && state.config.game_mode) {
+      chk.checked = !!state.config.game_mode.auto_hibernate;
+    }
+
+    const wrap = document.getElementById("accountsWrap");
+    if (!accounts.length) {
+      wrap.innerHTML =
+        '<div class="empty">No Discord accounts added yet. Click <strong>Login with Discord</strong> below — you can add and switch between multiple accounts anytime.</div>';
+      document.getElementById("addAccountBtn").textContent = "+ Login with Discord";
+      return;
+    }
+
+    document.getElementById("addAccountBtn").textContent = "+ Add Another Discord Account";
+    wrap.innerHTML = accounts
+      .map((acc) => {
+        const initial = esc((acc.display_name || acc.username || "?").slice(0, 1).toUpperCase());
+        const avatarHtml = acc.avatar_url
+          ? '<img src="' + esc(acc.avatar_url) + '" alt="">'
+          : initial;
+        const daemonStatus = acc.has_ping_daemon_ready
+          ? '<span class="dot-ready">● Game Mode Pings Ready</span>'
+          : '<span>● Sign in to sync pings</span>';
+        return (
+          '<div class="account-card">' +
+            '<div class="acc-left">' +
+              '<div class="avatar">' + avatarHtml + '</div>' +
+              '<div class="acc-meta">' +
+                '<div class="acc-name">' + esc(acc.display_name) + '</div>' +
+                '<div class="acc-sub">@' + esc(acc.username) + ' ' + daemonStatus + '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="acc-actions">' +
+              '<button class="btn" data-switch="' + esc(acc.profile_id) + '">Open</button>' +
+              '<button class="btn btn-danger" data-remove="' + esc(acc.profile_id) + '" title="Remove account">✕</button>' +
+            '</div>' +
+          '</div>'
+        );
+      })
+      .join("");
+
+    wrap.querySelectorAll("[data-switch]").forEach((el) => {
+      el.addEventListener("click", () => {
+        sendIpc({ type: "switch_account", profile_id: el.getAttribute("data-switch") });
+      });
+    });
+
+    wrap.querySelectorAll("[data-remove]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const pid = el.getAttribute("data-remove");
+        if (confirm("Remove this Discord account from BuffCord?")) {
+          sendIpc({ type: "remove_account", profile_id: pid });
+        }
+      });
+    });
+  }
+
+  window.__buffcordReceiveState = renderState;
+
+  document.getElementById("addAccountBtn").addEventListener("click", () => {
+    sendIpc({ type: "add_account" });
+  });
+
+  document.getElementById("testPingBtn").addEventListener("click", () => {
+    sendIpc({ type: "test_ping_notification" });
+  });
+
+  document.getElementById("autoHibernateChk").addEventListener("change", (e) => {
+    const gm = (currentState && currentState.config && currentState.config.game_mode) || {
+      auto_hibernate: true,
+      hibernate_delay_ms: 1500,
+      close_to_tray: true,
+      play_ping_sound: true,
+      show_toast_notifications: true,
+      alert_on_everyone: true,
+      flash_taskbar_on_ping: true,
+    };
+    sendIpc({
+      type: "update_game_mode",
+      auto_hibernate: !!e.target.checked,
+      hibernate_delay_ms: gm.hibernate_delay_ms,
+      close_to_tray: gm.close_to_tray,
+      play_ping_sound: gm.play_ping_sound,
+      show_toast_notifications: gm.show_toast_notifications,
+      alert_on_everyone: gm.alert_on_everyone,
+      flash_taskbar_on_ping: gm.flash_taskbar_on_ping,
+    });
+  });
+
+  sendIpc({ type: "get_state" });
+</script>
+</body>
+</html>
