@@ -1,4 +1,4 @@
-name: Build & Release BuffCord (Windows BC.exe & Android BC.apk)
+name: Build & Release BC.exe
 
 on:
   push:
@@ -20,7 +20,7 @@ env:
 
 jobs:
   build-windows:
-    name: Build Windows (BC.exe)
+    name: Build BuffCord (BC.exe) on Windows
     runs-on: windows-latest
 
     steps:
@@ -34,8 +34,6 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
-        with:
-          key: windows
 
       - name: Run unit tests
         shell: pwsh
@@ -66,7 +64,7 @@ jobs:
           }
           exit $code
 
-      - name: Run Clippy lints (Windows)
+      - name: Run Clippy lints
         shell: pwsh
         run: |
           $output = cargo clippy --all-targets --message-format=json -- -D warnings 2>&1
@@ -116,211 +114,52 @@ jobs:
             target/release/BC.exe.sha256
           if-no-files-found: error
 
-  build-android:
-    name: Build Android (BC.apk)
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust stable toolchain & Android targets
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-          targets: aarch64-linux-android, armv7-linux-androideabi
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: android
-
-      - name: Configure Android NDK cross-compilers
-        shell: bash
-        run: |
-          set -euo pipefail
-          NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
-          if [[ -z "$NDK_HOME" || ! -d "$NDK_HOME" ]]; then
-            ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-            NDK_HOME="$(find "$ANDROID_SDK/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
-          fi
-          NDK_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          if [[ ! -x "$NDK_BIN/aarch64-linux-android26-clang" ]]; then
-            echo "::error::Android NDK clang not found in $NDK_BIN"
-            exit 1
-          fi
-          echo "Using Android NDK: $NDK_HOME"
-          {
-            echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android26-clang"
-            echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar"
-            echo "RANLIB_aarch64_linux_android=$NDK_BIN/llvm-ranlib"
-            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN/aarch64-linux-android26-clang"
-            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
-            echo "CC_armv7_linux_androideabi=$NDK_BIN/armv7a-linux-androideabi26-clang"
-            echo "AR_armv7_linux_androideabi=$NDK_BIN/llvm-ar"
-            echo "RANLIB_armv7_linux_androideabi=$NDK_BIN/llvm-ranlib"
-            echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$NDK_BIN/armv7a-linux-androideabi26-clang"
-          } >> "$GITHUB_ENV"
-
-      - name: Run Clippy lints (Android ARM64)
-        shell: bash
-        run: |
-          set -o pipefail
-          python3 - <<'PYEOF'
-          import json, subprocess, sys
-
-          proc = subprocess.Popen(
-              ["cargo", "clippy", "--lib", "--target", "aarch64-linux-android",
-               "--message-format=json", "--", "-D", "warnings"],
-              stdout=subprocess.PIPE,
-              stderr=subprocess.STDOUT,
-              text=True,
-          )
-          for line in proc.stdout:
-              s = line.strip()
-              if s.startswith("{"):
-                  try:
-                      obj = json.loads(s)
-                      if obj.get("reason") == "compiler-message":
-                          msg = obj.get("message", {})
-                          level = msg.get("level")
-                          if level in ("error", "warning"):
-                              spans = [sp for sp in msg.get("spans", []) if sp.get("is_primary")]
-                              rendered = (msg.get("rendered") or msg.get("message") or "").replace("\n", " ").strip()
-                              if spans:
-                                  sp = spans[0]
-                                  print(f"::error file={sp['file_name']},line={sp['line_start']}::{rendered}")
-                              else:
-                                  print(f"::error::{rendered}")
-                              continue
-                  except Exception:
-                      pass
-              print(line, end="")
-          sys.exit(proc.wait())
-          PYEOF
-
-      - name: Build pure-Rust Android libraries (arm64-v8a & armeabi-v7a)
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --lib --release --target aarch64-linux-android
-          cargo build --lib --release --target armv7-linux-androideabi
-          mkdir -p target/android-libs/arm64-v8a target/android-libs/armeabi-v7a
-          cp target/aarch64-linux-android/release/libbuffcord.so target/android-libs/arm64-v8a/libbuffcord.so
-          cp target/armv7-linux-androideabi/release/libbuffcord.so target/android-libs/armeabi-v7a/libbuffcord.so
-          ls -lh target/android-libs/*/libbuffcord.so
-
-      - name: Package & sign BC.apk
-        shell: bash
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-        run: |
-          set -euo pipefail
-          VERSION="$(grep -m1 '^version\s*=' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
-          IFS='.' read -r MAJ MIN PAT <<< "$VERSION"
-          VERSION_CODE="$(( MAJ * 10000 + MIN * 100 + PAT ))"
-          mkdir -p target/release
-          bash android/build_apk.sh target/android-libs target/release/BC.apk "$VERSION" "$VERSION_CODE"
-          # Normalize sha256 filename to basename BC.apk
-          HASH="$(awk '{print $1}' target/release/BC.apk.sha256)"
-          printf "%s  BC.apk" "$HASH" > target/release/BC.apk.sha256
-          echo "Built BC.apk (v$VERSION / code $VERSION_CODE), SHA256: $HASH"
-
-      - name: Upload BC.apk build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: BuffCord-Android-BC.apk
-          path: |
-            target/release/BC.apk
-            target/release/BC.apk.sha256
-          if-no-files-found: error
-
-  publish-release:
-    name: Publish GitHub Release (BC.exe + BC.apk)
-    needs: [build-windows, build-android]
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download Windows BC.exe artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: BuffCord-Windows-BC.exe
-          path: release-assets
-
-      - name: Download Android BC.apk artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: BuffCord-Android-BC.apk
-          path: release-assets
-
-      - name: Publish BC.exe & BC.apk on the same GitHub Release
-        shell: bash
+      - name: Publish BC.exe to GitHub Releases
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
-          VERSION="$(grep -m1 '^version\s*=' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            TAG="$GITHUB_REF_NAME"
-          else
-            TAG="v$VERSION"
-          fi
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $tag = if ($env:GITHUB_REF -like "refs/tags/v*") { $env:GITHUB_REF_NAME } else { "v$version" }
+          $sizeMB = [math]::Round((Get-Item "target/release/BC.exe").Length / 1MB, 2)
+          $sha256 = (Get-Content "target/release/BC.exe.sha256" -Raw).Trim()
 
-          EXE_MB="$(awk -v b="$(stat -c%s release-assets/BC.exe)" 'BEGIN { printf "%.2f", b/1048576 }')"
-          APK_MB="$(awk -v b="$(stat -c%s release-assets/BC.apk)" 'BEGIN { printf "%.2f", b/1048576 }')"
-          EXE_SHA="$(cat release-assets/BC.exe.sha256)"
-          APK_SHA="$(cat release-assets/BC.apk.sha256)"
+          $notesLines = @(
+            "# BuffCord $tag - Ultra-Fast Rust Discord Client by Buffer",
+            "",
+            "Download **``BC.exe``** below and run it directly - no Electron runtime, no installer bloat.",
+            "",
+            "## Highlights",
+            "- **Pure Rust Native Host** (~$sizeMB MB standalone portable ``BC.exe``)",
+            "- **Native Discord UI (Zero Emojis)**: Integrates cleanly into Discord's own top bar and native User Settings styling without shifting layout or breaking profile cards.",
+            "- **Instant 0.01s Game Mode Suspend & Resume**: Tabbing out suspends WebView2 to 0% CPU/GPU via ``ICoreWebView2_3::TrySuspend``, trims physical RAM across the entire process tree, and runs the pure-Rust Discord Gateway ping daemon with the **default Discord ping sound**. Returning restores Discord instantly with zero reload.",
+            "- **0.01s TurboChannelCache**: Hover-prefetches channels and serves cached message & profile responses in sub-millisecond time across both ``fetch`` and ``XHR``.",
+            "- **Live Total RAM Telemetry**: Measures real RAM across ``BC.exe`` and all child WebView2 processes and updates live every 2 seconds.",
+            "- **Every Discord Feature Kept**: Quests, Profile Cards, Avatar Decorations, Emojis, Edit Profile, Multi-Account Switcher, Video Calling, and Screen Sharing (with Vencord-inspired ``WebScreenShareFixes``) all work seamlessly.",
+            "",
+            "### SHA-256 Checksum",
+            '```',
+            "$sha256",
+            '```'
+          )
 
-          cat > release-notes.md <<EOF
-          # BuffCord $TAG - Ultra-Fast Rust Discord Client for Windows & Android by Buffer
+          $notesFile = "release-notes.md"
+          ($notesLines -join "`n") | Out-File -Encoding utf8 $notesFile
 
-          Download **\`BC.exe\`** for Windows or **\`BC.apk\`** for Android below - both powered by the exact same pure-Rust BuffCord core.
+          # Check if release already exists for this tag
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
 
-          ## Downloads
-          - **Windows (x64)**: \`BC.exe\` (~${EXE_MB} MB portable standalone executable)
-          - **Android (ARM64 + ARMv7, Android 8.0+)**: \`BC.apk\` (~${APK_MB} MB signed universal APK)
-
-          ## Highlights
-          - **Shared Pure-Rust Core (Windows & Android)**: Multi-account token vault, 13 Vencord-inspired plugins, Discord Gateway v10 Ping Daemon, official \`message1\` ping WAV cache, and live kernel RAM telemetry shared natively across \`BC.exe\` and \`libbuffcord.so\` inside \`BC.apk\`.
-          - **Native Discord UI (Zero Emojis)**: Integrates cleanly into Discord's own styling without breaking profile cards, plus responsive mobile slide-out server/channel drawer and edge-swipe gestures on Android phones.
-          - **Instant ~0.01s Game Mode Suspend & Resume**: Switching to a game or another app suspends WebView to minimal CPU/GPU/RAM and runs the pure-Rust Discord Gateway ping daemon with the **default Discord ping sound** (with Call-Safe foreground protection during voice/video calls). Returning restores Discord instantaneously with zero reload.
-          - **~0.01s TurboChannelCache**: Hover-prefetches (Windows) and touchstart-prefetches (Android) channels and serves cached messages & profiles in sub-millisecond time across \`fetch\` and \`XHR\`.
-          - **Live Total RAM Telemetry**: Measures real memory footprint across BuffCord + WebView and updates live every 2 seconds.
-          - **Full Discord Feature Parity**: Quests, Profile Cards, Avatar Decorations, Emojis, Edit Profile, Multi-Account Switcher, Video Calling, and Screen Sharing (\`WebScreenShareFixes\`) all work seamlessly.
-
-          ### SHA-256 Checksums
-          \`\`\`
-          $EXE_SHA
-          $APK_SHA
-          \`\`\`
-          EOF
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              release-assets/BC.exe \
-              release-assets/BC.exe.sha256 \
-              release-assets/BC.apk \
-              release-assets/BC.apk.sha256 \
-              --clobber
-            gh release edit "$TAG" \
-              --title "BuffCord $TAG (Windows BC.exe & Android BC.apk)" \
-              --notes-file release-notes.md \
-              --draft=false
-          else
-            gh release create "$TAG" \
-              release-assets/BC.exe \
-              release-assets/BC.exe.sha256 \
-              release-assets/BC.apk \
-              release-assets/BC.apk.sha256 \
-              --target "$GITHUB_SHA" \
-              --title "BuffCord $TAG (Windows BC.exe & Android BC.apk)" \
-              --notes-file release-notes.md \
+          if ($exists) {
+            gh release upload $tag "target/release/BC.exe" "target/release/BC.exe.sha256" --clobber
+            gh release edit $tag --title "BuffCord $tag (BC.exe)" --notes-file $notesFile --draft=false
+          } else {
+            gh release create $tag "target/release/BC.exe" "target/release/BC.exe.sha256" `
+              --target $env:GITHUB_SHA `
+              --title "BuffCord $tag (BC.exe)" `
+              --notes-file $notesFile `
               --latest
-          fi
+          }
