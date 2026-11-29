@@ -222,7 +222,31 @@ pub fn measure_memory(webview_browser_pid: Option<u32>) -> MemoryStats {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "android")]
+pub fn measure_memory(_webview_browser_pid: Option<u32>) -> MemoryStats {
+    // Read real resident memory (VmRSS) directly from Linux kernel `/proc/self/status`
+    let mut rss_kb: u64 = 0;
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok())
+                {
+                    rss_kb = kb;
+                    break;
+                }
+            }
+        }
+    }
+    let mb = (rss_kb + 512) / 1024;
+    MemoryStats {
+        total_mb: mb,
+        host_mb: mb,
+        webview_mb: 0,
+        process_count: 1,
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 pub fn measure_memory(_webview_browser_pid: Option<u32>) -> MemoryStats {
     MemoryStats::default()
 }

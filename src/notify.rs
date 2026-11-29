@@ -70,6 +70,24 @@ pub fn has_cached_discord_ping() -> bool {
     DISCORD_PING_WAV_U16.get().is_some()
 }
 
+/// Ensures a playable WAV file exists on disk (preferring Discord's cached official `message1`
+/// WAV, falling back to our pure-Rust Discord-style marimba pop WAV) and returns its path.
+/// Used by Android's `MediaPlayer` for native ping playback in Game Mode.
+pub fn ensure_ping_wav_file(data_dir: &Path) -> PathBuf {
+    let cached = cached_ping_wav_path(data_dir);
+    if cached.exists() {
+        return cached;
+    }
+    let fallback = data_dir.join("sounds").join("fallback_ping.wav");
+    if !fallback.exists() {
+        if let Some(parent) = fallback.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&fallback, synthesize_ping_wav_bytes());
+    }
+    fallback
+}
+
 /// Synthesizes a faithful warm woody two-tap marimba/kalimba notification pop matching
 /// Discord's iconic default `message1` ping timbre (PCM 16-bit mono, 44.1 kHz).
 /// Used as an instant zero-dependency fallback until Discord's `message1` asset is cached.

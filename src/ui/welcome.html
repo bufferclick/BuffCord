@@ -318,7 +318,7 @@
         </div>
       </div>
       <div class="meta-pills">
-        <span class="tag" id="versionTag">v2.1.0</span>
+        <span class="tag" id="versionTag">v2.2.0</span>
         <span class="tag" id="ramTag">-- MB</span>
       </div>
     </div>
@@ -356,8 +356,11 @@
 <script>
 (function () {
   function sendIpc(payload) {
+    const raw = JSON.stringify(payload);
     if (window.ipc && typeof window.ipc.postMessage === "function") {
-      window.ipc.postMessage(JSON.stringify(payload));
+      window.ipc.postMessage(raw);
+    } else if (window.__BuffCordAndroid && typeof window.__BuffCordAndroid.postMessage === "function") {
+      window.__BuffCordAndroid.postMessage(raw);
     }
   }
 
@@ -375,12 +378,12 @@
     const tag = document.getElementById("ramTag");
     if (!tag) return;
     tag.textContent = totalMb + " MB";
-    tag.title = "Total RAM: " + totalMb + " MB (Host: " + hostMb + " MB, WebView2: " + wvMb + " MB across " + procs + " processes)";
+    tag.title = "Total RAM: " + totalMb + " MB (Host: " + hostMb + " MB, WebView: " + wvMb + " MB across " + procs + " process" + (procs === 1 ? "" : "es") + ")";
   }
 
   function render(state) {
     currentState = state;
-    document.getElementById("versionTag").textContent = "v" + (state.version || "2.1.0");
+    document.getElementById("versionTag").textContent = "v" + (state.version || "2.2.0");
     if (state.ram) {
       updateRamDisplay(state.ram.total_mb, state.ram.host_mb, state.ram.webview_mb, state.ram.process_count);
     }

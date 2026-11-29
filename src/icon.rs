@@ -160,11 +160,13 @@ pub fn encode_ico(size: u32) -> Vec<u8> {
     out
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn window_icon() -> Option<tao::window::Icon> {
     let rgba = render_rgba(32, false);
     tao::window::Icon::from_rgba(rgba, 32, 32).ok()
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn tray_icon(has_unread_ping: bool) -> Option<tray_icon::Icon> {
     let rgba = render_rgba(32, has_unread_ping);
     tray_icon::Icon::from_rgba(rgba, 32, 32).ok()
