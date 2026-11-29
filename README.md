@@ -1,0 +1,2 @@
+# BuffCord
+LightWeight Discord Alternative. 
