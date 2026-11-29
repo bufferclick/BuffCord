@@ -16,7 +16,7 @@ mod ui;
 
 use crate::accounts::{profile_webview_dir, AccountStore, AuthenticatedAccount};
 use crate::config::{data_dir, BuffCordConfig};
-use crate::gateway::{spawn_ping_daemon, GatewayHandle, PingEvent};
+use crate::gateway::{spawn_ping_daemon, GatewayHandle, PingNotification};
 use crate::ipc::{IpcRequest, StateSnapshot};
 use crate::plugins::BUILTIN_PLUGINS;
 use base64::Engine;
@@ -50,7 +50,7 @@ enum AppEvent {
     HibernateTimerFired(u64),
     PostSuspendTrim(u64),
     RamTick,
-    GatewayPing(Box<PingEvent>),
+    GatewayPing(Box<PingNotification>),
     TrayIcon(Box<TrayIconEvent>),
     Menu(MenuEvent),
 }
