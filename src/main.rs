@@ -3,22 +3,15 @@
 //! BuffCord (`BC.exe`) — Ultra-fast, lightweight pure-Rust Discord client for Windows by Buffer.
 //! Inspired by Vencord (https://github.com/Vendicated/Vencord).
 
-mod accounts;
-mod config;
-mod crypto;
-mod gateway;
-mod icon;
-mod ipc;
-mod memory;
-mod notify;
-mod plugins;
-mod ui;
-
-use crate::accounts::{profile_webview_dir, AccountStore, AuthenticatedAccount};
-use crate::config::{data_dir, BuffCordConfig};
-use crate::gateway::{spawn_ping_daemon, GatewayHandle, PingNotification};
-use crate::ipc::{IpcRequest, StateSnapshot};
-use crate::plugins::BUILTIN_PLUGINS;
+use buffcord::accounts::{profile_webview_dir, AccountStore, AuthenticatedAccount};
+use buffcord::config::{data_dir, BuffCordConfig};
+use buffcord::gateway::{spawn_ping_daemon, GatewayHandle, PingNotification};
+use buffcord::icon;
+use buffcord::ipc::{IpcRequest, StateSnapshot};
+use buffcord::memory;
+use buffcord::notify;
+use buffcord::plugins::BUILTIN_PLUGINS;
+use buffcord::ui;
 use base64::Engine;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

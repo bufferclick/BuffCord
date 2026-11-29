@@ -1,7 +1,10 @@
 /target
 Cargo.lock
 *.exe
+*.apk
+*.so
 *.pdb
 *.log
+*.sha256
 .DS_Store
 Thumbs.db
