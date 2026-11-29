@@ -1,0 +1,66 @@
+// Minimal CSS for BuffCord UI - removing all useless features
+:root {
+    --bg-color: #2f3136;
+    --text-color: #ffffff;
+    --accent-color: #5865f2;
+}
+
+body {
+    background-color: var(--bg-color);
+    color: var(--text-color);
+    margin: 0;
+    padding: 0;
+    font-family: 'Segoe UI', sans-serif;
+}
+
+/* Stripped down tabs - only essential */
+.tab-bar {
+    display: flex;
+    background: #202225;
+    height: 48px;
+}
+
+.tab {
+    padding: 0 16px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+}
+
+.tab:hover {
+    background: #2f3136;
+}
+
+/* Profile editing */
+.profile-editor {
+    padding: 20px;
+}
+
+input, textarea {
+    background: #40444b;
+    border: 1px solid #202225;
+    color: white;
+    padding: 8px;
+    border-radius: 4px;
+    width: 100%;
+}
+
+/* Video/Screen Sharing */
+.media-container {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16/9;
+    background: #000;
+}
+
+/* Emojis */
+.emoji-picker {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    gap: 4px;
+}
+
+/* Game Mode: Stripped CSS */
+.game-mode-active {
+    display: none !important;
+}

@@ -1,0 +1,39 @@
+{
+  "name": "buffcord",
+  "productName": "BuffCord",
+  "version": "1.0.0",
+  "description": "Extremely lightweight Discord alternative for Windows by Buffer",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder",
+    "dev": "electron . --dev"
+  },
+  "author": "Buffer",
+  "license": "MIT",
+  "build": {
+    "appId": "com.buffer.buffcord",
+    "win": {
+      "target": "nsis",
+      "icon": "assets/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "installerHeaderIcon": "assets/icon.ico",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "BC-${version}.${ext}"
+    }
+  },
+  "dependencies": {
+    "electron": "^30.0.0",
+    "discord-oauth2": "^2.0.0",
+    "supabase": "^2.0.0"
+  },
+  "devDependencies": {
+    "electron-builder": "^24.0.0"
+  }
+}
