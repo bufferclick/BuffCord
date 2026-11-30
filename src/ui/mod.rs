@@ -4317,7 +4317,7 @@ fn render_login_screen(
                                                 let p = ui.painter();
                                                 for y in 0..qr.width {
                                                     for x in 0..qr.width {
-                                                        if qr.modules[y * qr.width + x] {
+                                                        if qr.dark_modules[y * qr.width + x] {
                                                             p.rect_filled(
                                                                 Rect::from_min_size(
                                                                     pos2(
