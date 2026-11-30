@@ -17,11 +17,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 const DISCORD_GATEWAY_URL: &str =
-    "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream";
+    "wss://gateway.discord.gg/?v=9&encoding=json&compress=zlib-stream";
 const ZLIB_SUFFIX: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
+const WS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -254,10 +256,13 @@ async fn run_gateway_loop<F>(
         let url = resume_url
             .as_deref()
             .map(|u| {
-                if u.contains("v=10") {
+                if u.contains("encoding=json") {
                     u.to_string()
                 } else {
-                    format!("{}/?v=10&encoding=json&compress=zlib-stream", u.trim_end_matches('/'))
+                    format!(
+                        "{}/?v=9&encoding=json&compress=zlib-stream",
+                        u.trim_end_matches('/')
+                    )
                 }
             })
             .unwrap_or_else(|| DISCORD_GATEWAY_URL.to_string());
@@ -285,26 +290,28 @@ async fn run_gateway_loop<F>(
                 session_id = None;
                 resume_url = None;
                 last_seq = None;
+                backoff = Duration::from_secs(1);
             }
-            SessionOutcome::Reconnect => {}
+            SessionOutcome::Reconnect(reason) => {
+                on_event(GatewayEvent::Status(format!("Retrying ({reason})...")));
+            }
         }
 
         if *stop_rx.borrow() {
             break;
         }
-        on_event(GatewayEvent::Status("Reconnecting...".to_string()));
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {}
             _ = stop_rx.changed() => break,
         }
-        backoff = (backoff * 2).min(Duration::from_secs(20));
+        backoff = (backoff * 2).min(Duration::from_secs(15));
     }
 }
 
 enum SessionOutcome {
     Stopped,
     AuthRejected,
-    Reconnect,
+    Reconnect(String),
     ResetAndReconnect,
 }
 
@@ -323,10 +330,22 @@ async fn run_single_session<F>(
 where
     F: Fn(GatewayEvent) + Send + Sync + 'static,
 {
-    let ws = match connect_async(url).await {
-        Ok((stream, _)) => stream,
-        Err(_) => return SessionOutcome::Reconnect,
+    let mut req = match url.into_client_request() {
+        Ok(r) => r,
+        Err(e) => return SessionOutcome::Reconnect(format!("bad url: {e}")),
     };
+    if let Ok(origin) = "https://discord.com".parse() {
+        req.headers_mut().insert("Origin", origin);
+    }
+    if let Ok(ua) = WS_USER_AGENT.parse() {
+        req.headers_mut().insert("User-Agent", ua);
+    }
+
+    let ws = match connect_async(req).await {
+        Ok((stream, _)) => stream,
+        Err(e) => return SessionOutcome::Reconnect(format!("net: {e}")),
+    };
+    on_event(GatewayEvent::Status("Authenticating...".to_string()));
 
     let (mut write, mut read) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
@@ -391,7 +410,7 @@ where
             }
             next = read.next() => {
                 let Some(frame) = next else {
-                    break SessionOutcome::Reconnect;
+                    break SessionOutcome::Reconnect("eof".to_string());
                 };
                 let raw_json = match frame {
                     Ok(Message::Text(t)) => t.to_string(),
@@ -404,13 +423,13 @@ where
                         }
                         let Some(decompressed) = inflate_zlib_packet(&mut inflater, &compressed_buf) else {
                             compressed_buf.clear();
-                            break SessionOutcome::Reconnect;
+                            break SessionOutcome::Reconnect("zlib".to_string());
                         };
                         compressed_buf.clear();
                         decompressed
                     }
                     Ok(Message::Close(cf)) => {
-                        if let Some(frame) = cf {
+                        let code_info = if let Some(frame) = cf {
                             let code: u16 = frame.code.into();
                             if matches!(code, 4004 | 4010 | 4011 | 4013 | 4014) {
                                 break SessionOutcome::AuthRejected;
@@ -418,11 +437,14 @@ where
                             if matches!(code, 4007 | 4009) {
                                 break SessionOutcome::ResetAndReconnect;
                             }
-                        }
-                        break SessionOutcome::Reconnect;
+                            format!("close {code}")
+                        } else {
+                            "closed".to_string()
+                        };
+                        break SessionOutcome::Reconnect(code_info);
                     }
                     Ok(_) => continue,
-                    Err(_) => break SessionOutcome::Reconnect,
+                    Err(e) => break SessionOutcome::Reconnect(format!("ws: {e}")),
                 };
 
                 let Ok(val) = serde_json::from_str::<Value>(&raw_json) else {
@@ -516,11 +538,11 @@ where
                         };
                         let _ = out_tx.send(json!({ "op": 1, "d": d }).to_string());
                     }
-                    7 => break SessionOutcome::Reconnect,
+                    7 => break SessionOutcome::Reconnect("op7".to_string()),
                     9 => {
                         let resumable = val.get("d").and_then(Value::as_bool).unwrap_or(false);
                         if resumable {
-                            break SessionOutcome::Reconnect;
+                            break SessionOutcome::Reconnect("op9".to_string());
                         } else {
                             break SessionOutcome::ResetAndReconnect;
                         }
@@ -545,12 +567,15 @@ where
     outcome
 }
 
+/// Decompresses a complete Discord `zlib-stream` packet (ending in `00 00 FF FF`),
+/// draining ALL output chunks even after `consumed == input.len()` so multi-megabyte
+/// `READY` payloads are never truncated!
 fn inflate_zlib_packet(inflater: &mut Decompress, input: &[u8]) -> Option<String> {
     let mut output = Vec::with_capacity(input.len() * 4);
-    let mut chunk = [0u8; 16 * 1024];
+    let mut chunk = [0u8; 32 * 1024];
     let mut consumed = 0usize;
 
-    while consumed < input.len() {
+    loop {
         let before_in = inflater.total_in();
         let before_out = inflater.total_out();
         let status = inflater
@@ -560,10 +585,13 @@ fn inflate_zlib_packet(inflater: &mut Decompress, input: &[u8]) -> Option<String
         let delta_out = (inflater.total_out() - before_out) as usize;
         consumed += delta_in;
         output.extend_from_slice(&chunk[..delta_out]);
-        if delta_in == 0 && delta_out == 0 {
+        if matches!(status, flate2::Status::StreamEnd) {
             break;
         }
-        if matches!(status, flate2::Status::StreamEnd) {
+        if consumed >= input.len() && delta_out < chunk.len() {
+            break;
+        }
+        if delta_in == 0 && delta_out == 0 {
             break;
         }
     }
@@ -757,11 +785,10 @@ fn handle_dispatch<F>(
             }
 
             let mut read_states = HashMap::new();
-            if let Some(entries) = d
+            let rs_entries = d
                 .get("read_state")
-                .and_then(|rs| rs.get("entries"))
-                .and_then(Value::as_array)
-            {
+                .and_then(|rs| rs.get("entries").and_then(Value::as_array).or_else(|| rs.as_array()));
+            if let Some(entries) = rs_entries {
                 for e in entries {
                     if let Some(cid) = e.get("id").and_then(Value::as_str) {
                         let last = e
@@ -786,17 +813,29 @@ fn handle_dispatch<F>(
             })));
         }
         "READY_SUPPLEMENTAL" => {
-            if let Some(arr) = d
-                .get("merged_presences")
-                .and_then(|m| m.get("friends"))
-                .and_then(Value::as_array)
-            {
-                for p in arr {
-                    if let Some(uid) = p.get("user_id").and_then(Value::as_str) {
-                        on_event(GatewayEvent::PresenceUpdate {
-                            user_id: uid.to_string(),
-                            presence: parse_presence(p),
-                        });
+            if let Some(mp) = d.get("merged_presences") {
+                if let Some(arr) = mp.get("friends").and_then(Value::as_array) {
+                    for p in arr {
+                        if let Some(uid) = p.get("user_id").and_then(Value::as_str) {
+                            on_event(GatewayEvent::PresenceUpdate {
+                                user_id: uid.to_string(),
+                                presence: parse_presence(p),
+                            });
+                        }
+                    }
+                }
+                if let Some(g_arrs) = mp.get("guilds").and_then(Value::as_array) {
+                    for g_list in g_arrs {
+                        if let Some(entries) = g_list.as_array() {
+                            for p in entries {
+                                if let Some(uid) = p.get("user_id").and_then(Value::as_str) {
+                                    on_event(GatewayEvent::PresenceUpdate {
+                                        user_id: uid.to_string(),
+                                        presence: parse_presence(p),
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1030,5 +1069,60 @@ fn handle_dispatch<F>(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compress, Compression, FlushCompress};
+
+    fn compress_sync_packet(comp: &mut Compress, raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(raw.len() + 64);
+        let mut buf = [0u8; 4096];
+        let mut consumed = 0usize;
+        while consumed < raw.len() {
+            let before_in = comp.total_in();
+            let before_out = comp.total_out();
+            comp.compress(&raw[consumed..], &mut buf, FlushCompress::None)
+                .unwrap();
+            consumed += (comp.total_in() - before_in) as usize;
+            let dout = (comp.total_out() - before_out) as usize;
+            out.extend_from_slice(&buf[..dout]);
+        }
+        // Flush exactly one Z_SYNC_FLUSH marker (00 00 FF FF)
+        loop {
+            let before_out = comp.total_out();
+            comp.compress(&[], &mut buf, FlushCompress::Sync).unwrap();
+            let dout = (comp.total_out() - before_out) as usize;
+            out.extend_from_slice(&buf[..dout]);
+            if dout < buf.len() {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn inflate_large_multi_chunk_zlib_stream() {
+        let mut comp = Compress::new(Compression::default(), true);
+        let mut decomp = Decompress::new(true);
+
+        // Simulate a 250 KB Discord READY payload (highly compressible -> single small input chunk,
+        // huge multi-chunk output that used to truncate at 16 KB!)
+        let big_payload = format!(
+            "{{\"op\":0,\"t\":\"READY\",\"d\":{{\"pad\":\"{}\"}}}}",
+            "abcdefghij0123456789".repeat(12_500)
+        );
+        let p1 = compress_sync_packet(&mut comp, big_payload.as_bytes());
+        assert!(p1.ends_with(&ZLIB_SUFFIX));
+        let out1 = inflate_zlib_packet(&mut decomp, &p1).expect("first big packet must decode");
+        assert_eq!(out1, big_payload);
+
+        // Second packet over the SAME persistent zlib-stream inflater
+        let p2_raw = r#"{"op":0,"t":"MESSAGE_CREATE","d":{"id":"123","content":"hello"}}"#;
+        let p2 = compress_sync_packet(&mut comp, p2_raw.as_bytes());
+        let out2 = inflate_zlib_packet(&mut decomp, &p2).expect("second packet must stay synced");
+        assert_eq!(out2, p2_raw);
     }
 }

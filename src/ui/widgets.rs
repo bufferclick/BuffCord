@@ -1,8 +1,12 @@
-//! Zero-emoji geometric vector icons and native Discord widgets rendered purely in Rust via `egui::Painter`.
+//! Zero-emoji geometric vector icons and modern Discord Visual Refresh native widgets
+//! rendered purely in Rust via `egui::Painter`.
 
 use crate::css::BuffCordTheme;
 use crate::discord::PresenceStatus;
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextureHandle, Ui};
+use egui::{
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Response, Sense,
+    Stroke, StrokeKind, TextureHandle, Ui,
+};
 
 /// Converts a 24-bit Discord RGB integer (`0x5865F2`) into `Color32`.
 pub fn rgb_from_u32(val: u32) -> Color32 {
@@ -32,12 +36,168 @@ pub fn fallback_avatar_color(seed: &str) -> Color32 {
         (0x38, 0xBD, 0xF8),
         (0xDA, 0x37, 0x3C),
     ];
-    let h: usize = seed.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
+    let h: usize = seed
+        .bytes()
+        .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
     let (r, g, b) = PALETTE[h % PALETTE.len()];
     Color32::from_rgb(r, g, b)
 }
 
-/// Renders a crisp circular avatar (or initial fallback) with an optional Discord status dot.
+/// Crisp 1px subtle horizontal hairline divider (replaces harsh bright `ui.separator()`).
+pub fn hairline_h(ui: &mut Ui, color: Color32) {
+    let w = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+    ui.painter()
+        .line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0_f32, color));
+}
+
+/// Crisp pill badge (category tag, status chip, role tag, or unread counter).
+pub fn pill_badge(ui: &mut Ui, text: &str, bg: Color32, fg: Color32) {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_string(),
+        FontId::proportional(10.5),
+        fg,
+    );
+    let size = vec2(galley.size().x + 12.0, galley.size().y + 5.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same((size.y * 0.5) as u8), bg);
+    ui.painter().galley(
+        pos2(rect.min.x + 6.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+}
+
+/// Modern Discord primary Blurple button.
+pub fn primary_button(ui: &mut Ui, label: &str, theme: &BuffCordTheme) -> Response {
+    styled_button(
+        ui,
+        label,
+        theme.accent,
+        theme.accent_hover,
+        Color32::WHITE,
+        None,
+        vec2(14.0, 7.0),
+        13.0,
+    )
+}
+
+/// Full-width modern Discord primary Blurple button (e.g. login submit).
+pub fn primary_button_wide(
+    ui: &mut Ui,
+    label: &str,
+    width: f32,
+    theme: &BuffCordTheme,
+) -> Response {
+    styled_button_sized(
+        ui,
+        label,
+        vec2(width, 38.0),
+        theme.accent,
+        theme.accent_hover,
+        Color32::WHITE,
+        None,
+        13.5,
+    )
+}
+
+/// Modern Discord muted charcoal button.
+pub fn secondary_button(ui: &mut Ui, label: &str, theme: &BuffCordTheme) -> Response {
+    styled_button(
+        ui,
+        label,
+        Color32::from_rgb(0x2A, 0x2C, 0x34),
+        Color32::from_rgb(0x35, 0x38, 0x42),
+        theme.text_header,
+        Some(theme.border_subtle),
+        vec2(12.0, 6.0),
+        12.5,
+    )
+}
+
+/// Modern Discord crimson danger button.
+pub fn danger_button(ui: &mut Ui, label: &str, theme: &BuffCordTheme) -> Response {
+    styled_button(
+        ui,
+        label,
+        theme.red,
+        Color32::from_rgb(0xB8, 0x29, 0x2E),
+        Color32::WHITE,
+        None,
+        vec2(13.0, 6.5),
+        12.5,
+    )
+}
+
+/// Modern Discord green success button.
+pub fn success_button(ui: &mut Ui, label: &str, theme: &BuffCordTheme) -> Response {
+    styled_button(
+        ui,
+        label,
+        theme.green,
+        Color32::from_rgb(0x1B, 0x87, 0x48),
+        Color32::WHITE,
+        None,
+        vec2(13.0, 6.5),
+        12.5,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn styled_button(
+    ui: &mut Ui,
+    label: &str,
+    bg: Color32,
+    bg_hover: Color32,
+    fg: Color32,
+    border: Option<Color32>,
+    pad: egui::Vec2,
+    font_size: f32,
+) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(font_size), fg);
+    let size = vec2(galley.size().x + pad.x * 2.0, galley.size().y + pad.y * 2.0);
+    styled_button_sized(ui, label, size, bg, bg_hover, fg, border, font_size)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn styled_button_sized(
+    ui: &mut Ui,
+    label: &str,
+    size: egui::Vec2,
+    bg: Color32,
+    bg_hover: Color32,
+    fg: Color32,
+    border: Option<Color32>,
+    font_size: f32,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let fill = if resp.hovered() { bg_hover } else { bg };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), fill);
+    if let Some(bc) = border {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0_f32, bc),
+            StrokeKind::Inside,
+        );
+    }
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(font_size),
+        fg,
+    );
+    resp
+}
+
+/// Renders a crisp circular avatar (or initial fallback) with an authentic Discord status badge
+/// (Online green dot, Idle crescent, DND bar, Offline hollow ring).
 pub fn paint_avatar(
     ui: &mut Ui,
     size: f32,
@@ -48,6 +208,7 @@ pub fn paint_avatar(
     theme: &BuffCordTheme,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let p = ui.painter();
     if let Some(t) = tex {
         p.image(
@@ -62,25 +223,47 @@ pub fn paint_avatar(
             rect.center(),
             Align2::CENTER_CENTER,
             initial,
-            FontId::proportional((size * 0.46).max(10.0)),
+            FontId::proportional((size * 0.44).max(10.0)),
             Color32::WHITE,
         );
     }
 
     if let Some((st, ring_bg)) = status {
-        let dot_r = (size * 0.17).clamp(3.5, 8.0);
-        let dot_c = pos2(rect.max.x - dot_r * 0.75, rect.max.y - dot_r * 0.75);
-        p.circle_filled(dot_c, dot_r + 2.0, ring_bg);
-        p.circle_filled(dot_c, dot_r, status_color(st, theme));
+        let dot_r = (size * 0.165).clamp(3.6, 8.2);
+        let dot_c = pos2(rect.max.x - dot_r * 0.72, rect.max.y - dot_r * 0.72);
+        p.circle_filled(dot_c, dot_r + 2.2, ring_bg);
+        let st_col = status_color(st, theme);
+        p.circle_filled(dot_c, dot_r, st_col);
+        match st {
+            PresenceStatus::Idle => {
+                p.circle_filled(
+                    pos2(dot_c.x - dot_r * 0.34, dot_c.y - dot_r * 0.32),
+                    dot_r * 0.65,
+                    ring_bg,
+                );
+            }
+            PresenceStatus::Dnd => {
+                let hw = dot_r * 0.56;
+                p.line_segment(
+                    [pos2(dot_c.x - hw, dot_c.y), pos2(dot_c.x + hw, dot_c.y)],
+                    Stroke::new((dot_r * 0.38).max(1.5), ring_bg),
+                );
+            }
+            PresenceStatus::Offline => {
+                p.circle_filled(dot_c, dot_r * 0.48, ring_bg);
+            }
+            PresenceStatus::Online => {}
+        }
     }
 
     resp
 }
 
-/// Native Discord green pill toggle switch.
+/// Modern Discord green pill toggle switch with crisp indicator knob.
 pub fn discord_switch(ui: &mut Ui, on: &mut bool, theme: &BuffCordTheme) -> Response {
-    let desired = vec2(40.0, 22.0);
+    let desired = vec2(42.0, 24.0);
     let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+    resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
@@ -88,12 +271,18 @@ pub fn discord_switch(ui: &mut Ui, on: &mut bool, theme: &BuffCordTheme) -> Resp
     let p = ui.painter();
     let bg = if *on {
         theme.green
+    } else if resp.hovered() {
+        Color32::from_rgb(0x6E, 0x73, 0x80)
     } else {
-        Color32::from_rgb(0x80, 0x84, 0x8E)
+        Color32::from_rgb(0x55, 0x59, 0x66)
     };
-    p.rect_filled(rect, CornerRadius::same(11), bg);
-    let knob_x = if *on { rect.max.x - 11.0 } else { rect.min.x + 11.0 };
-    p.circle_filled(pos2(knob_x, rect.center().y), 8.0, Color32::WHITE);
+    p.rect_filled(rect, CornerRadius::same(12), bg);
+    let knob_x = if *on {
+        rect.max.x - 12.0
+    } else {
+        rect.min.x + 12.0
+    };
+    p.circle_filled(pos2(knob_x, rect.center().y), 8.5, Color32::WHITE);
     resp
 }
 
@@ -117,9 +306,15 @@ pub enum VectorIcon {
     Reply,
     Trash,
     Edit,
+    Copy,
+    Send,
+    ChevronDown,
+    ChevronRight,
+    Check,
+    Shield,
 }
 
-/// Draws a clean monochrome vector icon button (100% emoji-free).
+/// Draws a sleek monochrome vector icon button (100% emoji-free).
 pub fn icon_button(
     ui: &mut Ui,
     icon: VectorIcon,
@@ -129,6 +324,7 @@ pub fn icon_button(
     theme: &BuffCordTheme,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let hovered = resp.hovered();
     let p = ui.painter();
     if hovered || active {
@@ -137,14 +333,14 @@ pub fn icon_button(
         } else {
             theme.bg_modifier_hover
         };
-        p.rect_filled(rect, CornerRadius::same(4), fill);
+        p.rect_filled(rect, CornerRadius::same(6), fill);
     }
     let color = if hovered || active {
         theme.text_header
     } else {
         theme.text_muted
     };
-    paint_icon(p, rect.shrink(size * 0.22), icon, color);
+    paint_icon(p, rect.shrink(size * 0.24), icon, color);
     resp.on_hover_text(tooltip)
 }
 
@@ -153,7 +349,7 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: VectorIcon, color: Color3
     let w = rect.width();
     let h = rect.height();
     let pt = |nx: f32, ny: f32| -> Pos2 { pos2(rect.min.x + nx * w, rect.min.y + ny * h) };
-    let sw = (w * 0.11).clamp(1.3, 2.2);
+    let sw = (w * 0.11).clamp(1.3, 2.1);
     let stroke = Stroke::new(sw, color);
 
     match icon {
@@ -302,6 +498,43 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: VectorIcon, color: Color3
             p.line_segment([pt(0.20, 0.80), pt(0.74, 0.26)], stroke);
             p.line_segment([pt(0.64, 0.16), pt(0.84, 0.36)], stroke);
             p.line_segment([pt(0.16, 0.84), pt(0.34, 0.78)], stroke);
+        }
+        VectorIcon::Copy => {
+            p.rect_stroke(
+                Rect::from_min_max(pt(0.32, 0.14), pt(0.84, 0.68)),
+                CornerRadius::same(2),
+                stroke,
+                StrokeKind::Middle,
+            );
+            p.line_segment([pt(0.20, 0.34), pt(0.20, 0.84)], stroke);
+            p.line_segment([pt(0.20, 0.84), pt(0.68, 0.84)], stroke);
+        }
+        VectorIcon::Send => {
+            let pts = vec![pt(0.12, 0.16), pt(0.90, 0.50), pt(0.12, 0.84), pt(0.28, 0.50)];
+            p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        VectorIcon::ChevronDown => {
+            p.line_segment([pt(0.22, 0.36), pt(0.50, 0.66)], stroke);
+            p.line_segment([pt(0.50, 0.66), pt(0.78, 0.36)], stroke);
+        }
+        VectorIcon::ChevronRight => {
+            p.line_segment([pt(0.36, 0.22), pt(0.66, 0.50)], stroke);
+            p.line_segment([pt(0.66, 0.50), pt(0.36, 0.78)], stroke);
+        }
+        VectorIcon::Check => {
+            p.line_segment([pt(0.18, 0.52), pt(0.42, 0.76)], stroke);
+            p.line_segment([pt(0.42, 0.76), pt(0.84, 0.26)], stroke);
+        }
+        VectorIcon::Shield => {
+            let pts = vec![
+                pt(0.50, 0.10),
+                pt(0.84, 0.24),
+                pt(0.78, 0.62),
+                pt(0.50, 0.90),
+                pt(0.22, 0.62),
+                pt(0.16, 0.24),
+            ];
+            p.add(egui::Shape::closed_line(pts, stroke));
         }
     }
 }

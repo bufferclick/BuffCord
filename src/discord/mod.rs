@@ -67,6 +67,15 @@ impl DiscordUser {
             .unwrap_or(&self.username)
     }
 
+    pub fn initial(&self) -> String {
+        self.display_name()
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string()
+    }
+
     pub fn avatar_url(&self, size: u32) -> Option<String> {
         let hash = self.avatar.as_deref()?;
         if hash.is_empty() {
@@ -510,6 +519,14 @@ pub struct ReadStateTracker {
 }
 
 impl ReadStateTracker {
+    pub fn is_unread(&self, channel_id: &str) -> bool {
+        self.unread_channels.contains(channel_id)
+    }
+
+    pub fn mentions(&self, channel_id: &str) -> u32 {
+        self.mention_counts.get(channel_id).copied().unwrap_or(0)
+    }
+
     pub fn mark_read(&mut self, channel_id: &str, latest_msg_id: Option<&str>) {
         self.unread_channels.remove(channel_id);
         self.mention_counts.remove(channel_id);

@@ -1,7 +1,12 @@
-//! Pure-Rust Native Discord UI for BuffCord (`BC.exe`).
-//! Zero emojis in BuffCord chrome, pixel-faithful Discord dark aesthetic, live CSS theming,
-//! non-blank native Profile Cards, Quests, Friends, Search, Pins, QR/Email/Token Login,
-//! and on-demand Voice/Video/ScreenShare Call launching.
+//! Pure-Rust Modern Discord Visual Refresh UI for BuffCord (`BC.exe`).
+//!
+//! Architecture & Design:
+//! - 100% native Rust (`egui 0.31`) rendered onto Win32 GDI (~17-22 MB RAM, zero GPU bloat).
+//! - Modern Discord Visual Refresh Dark (Ash / Onyx) aesthetic: deep obsidian guild rail,
+//!   crisp dark slate sidebars, subtle 1px hairlines (zero harsh separators), pinned bottom
+//!   floating user dock, full-window Discord-style Settings view, grouped chat feed with
+//!   hover-only action toolbar, dimmed-backdrop native Profile Cards, and two-column QR login.
+//! - Zero Unicode emojis in BuffCord chrome — crisp geometric vector icons throughout.
 
 pub mod markdown;
 pub mod widgets;
@@ -13,19 +18,20 @@ use crate::discord::images::{DecodedImage, ImageCache, ImageKind};
 use crate::discord::remote_auth::QrMatrix;
 use crate::discord::{
     format_message_timestamp, snowflake_to_date_string, DiscordChannel, DiscordGuild,
-    DiscordMessage, DiscordProfile, DiscordQuest, DiscordUser, MemberListRow, PresenceStatus,
-    ReadStateTracker, Relationship, UserPresence,
+    DiscordMessage, DiscordProfile, DiscordQuest, DiscordRole, DiscordUser, MemberListRow,
+    PresenceStatus, ReadStateTracker, Relationship, UserPresence,
 };
 use crate::memory::MemoryStats;
 use crate::plugins::BUILTIN_PLUGINS;
 use crate::ui::markdown::{render_markdown, MarkdownClick, MarkdownContext};
 use crate::ui::widgets::{
-    discord_switch, fallback_avatar_color, icon_button, paint_avatar, paint_icon, rgb_from_u32,
-    status_color, VectorIcon,
+    danger_button, discord_switch, fallback_avatar_color, hairline_h, icon_button, paint_avatar,
+    paint_icon, pill_badge, primary_button, primary_button_wide, rgb_from_u32, secondary_button,
+    status_color, styled_button_sized, success_button, VectorIcon,
 };
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText,
-    ScrollArea, Sense, Stroke, TextEdit, Ui,
+    pos2, vec2, Align, Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key,
+    Layout, Margin, Order, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -80,6 +86,7 @@ pub enum UiAction {
     FactoryReset,
 
     // Navigation & Fetching
+    FetchGuildChannels(String),
     SelectChannel { guild_id: Option<String>, channel_id: String },
     PrefetchChannel(String),
     LoadOlderMessages { channel_id: String, before_id: String },
@@ -160,15 +167,17 @@ pub struct BuffCordUiState {
     pub selected_channel_id: Option<String>,
     pub main_view: MainView,
     pub friends_filter: FriendsFilter,
+    pub dm_filter: String,
+    pub plugin_search: String,
     pub collapsed_categories: HashSet<String>,
     pub show_member_list: bool,
     pub scroll_to_bottom: bool,
 
     // Composer
     pub composer_text: String,
-    pub replying_to: Option<(String, String)>, // (msg_id, author_name)
+    pub replying_to: Option<(String, String)>,
     pub reply_ping: bool,
-    pub editing_msg: Option<(String, String)>, // (msg_id, original_content)
+    pub editing_msg: Option<(String, String)>,
     pub pending_attachment: Option<PathBuf>,
     pub last_typing_sent: Option<Instant>,
 
@@ -215,7 +224,7 @@ impl BuffCordUiState {
         Self {
             version,
             show_login: !has_account,
-            login_tab: LoginTab::QrCode,
+            login_tab: LoginTab::EmailPassword,
             login_email: String::new(),
             login_password: String::new(),
             login_mfa_ticket: None,
@@ -226,9 +235,9 @@ impl BuffCordUiState {
             login_busy: false,
             login_needs_captcha: false,
             qr_matrix: None,
-            qr_status: "Connecting to Discord QR auth...".to_string(),
+            qr_status: "Generating Discord QR code...".to_string(),
 
-            gateway_status: "Offline".to_string(),
+            gateway_status: "Connecting...".to_string(),
             ram: MemoryStats::default(),
             call_window_open: false,
             call_label: String::new(),
@@ -251,6 +260,8 @@ impl BuffCordUiState {
             selected_channel_id: None,
             main_view: MainView::Chat,
             friends_filter: FriendsFilter::Online,
+            dm_filter: String::new(),
+            plugin_search: String::new(),
             collapsed_categories: HashSet::new(),
             show_member_list: true,
             scroll_to_bottom: true,
@@ -311,8 +322,8 @@ impl BuffCordUiState {
     pub fn current_channel(&self) -> Option<&DiscordChannel> {
         let cid = self.selected_channel_id.as_deref()?;
         if let Some(g) = self.current_guild() {
-            if let Some(c) = g.channels.iter().find(|c| c.id == cid) {
-                return Some(c);
+            if let Some(ch) = g.channels.iter().find(|c| c.id == cid) {
+                return Some(ch);
             }
         }
         self.dm_channels.iter().find(|c| c.id == cid)
@@ -327,7 +338,13 @@ impl BuffCordUiState {
     }
 }
 
-/// Renders one complete frame of BuffCord and returns any triggered user actions.
+/// Checks whether the user is currently holding `Ctrl + Shift + Alt` (Factory Reset chord).
+fn is_factory_reset_chord_held(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.modifiers.alt)
+        || crate::memory::ctrl_shift_alt_held()
+}
+
+/// Renders one complete frame of BuffCord and returns any emitted `UiAction`s.
 pub fn render_app<F>(
     ctx: &egui::Context,
     state: &mut BuffCordUiState,
@@ -338,953 +355,998 @@ pub fn render_app<F>(
     on_image: &F,
 ) -> Vec<UiAction>
 where
-    F: Fn(DecodedImage) + Clone + Send + 'static,
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
 {
-    let mut actions = Vec::new();
     state.theme.apply_to_egui(ctx);
+    let mut actions = Vec::new();
+    let factory_chord = is_factory_reset_chord_held(ctx);
 
-    // Expire stale typing indicators (>8s) and banner notices (>4s)
+    // Expire old typing indicators & transient banners
     let now = Instant::now();
-    for entries in state.typing_users.values_mut() {
-        entries.retain(|(_, _, t)| now.duration_since(*t) < Duration::from_secs(8));
+    for list in state.typing_users.values_mut() {
+        list.retain(|(_, _, t)| now.duration_since(*t) < Duration::from_secs(8));
     }
-    if let Some((_, t)) = &state.banner_notice {
-        if now.duration_since(*t) > Duration::from_secs(4) {
+    if let Some((_, ts)) = &state.banner_notice {
+        if now.duration_since(*ts) > Duration::from_secs(5) {
             state.banner_notice = None;
         }
     }
 
-    // Keyboard shortcuts: Ctrl+Shift+B -> BuffCord Settings, Esc -> close popouts
-    ctx.input(|inp| {
-        if inp.key_pressed(Key::Escape) {
-            if state.show_settings {
-                state.show_settings = false;
-            } else if state.active_profile.is_some() {
-                state.active_profile = None;
-            } else if state.show_account_menu {
-                state.show_account_menu = false;
-            } else if state.show_status_menu {
-                state.show_status_menu = false;
-            } else if state.show_pins {
-                state.show_pins = false;
-            } else if state.show_search_results {
-                state.show_search_results = false;
-            } else if state.replying_to.is_some() {
-                state.replying_to = None;
-            } else if state.editing_msg.is_some() {
-                state.editing_msg = None;
-                state.composer_text.clear();
-            }
+    // ESC closes overlays cleanly (just like official Discord)
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if state.active_profile.is_some() {
+            state.active_profile = None;
+        } else if state.show_account_menu || state.show_status_menu {
+            state.show_account_menu = false;
+            state.show_status_menu = false;
+        } else if state.show_pins || state.show_search_results {
+            state.show_pins = false;
+            state.show_search_results = false;
+        } else if state.show_settings {
+            state.show_settings = false;
+        } else if state.editing_msg.is_some() {
+            state.editing_msg = None;
+            state.composer_text.clear();
+        } else if state.replying_to.is_some() {
+            state.replying_to = None;
         }
-        if inp.modifiers.ctrl && inp.modifiers.shift && inp.key_pressed(Key::B) {
-            state.show_settings = !state.show_settings;
-        }
-    });
+    }
 
+    // 1. Login / Add Account Screen
     if state.show_login {
-        render_login_screen(ctx, state, accounts, &mut actions);
+        render_login_screen(ctx, state, accounts, &mut actions, factory_chord);
         return actions;
     }
 
-    let theme = state.theme.clone();
-
-    // 1. Top Native BuffCord Bar (34px — zero emojis, live RAM, Account Switcher, Strip, Settings)
-    egui::TopBottomPanel::top("bc_top_bar")
-        .exact_height(34.0)
-        .frame(
-            Frame::NONE
-                .fill(theme.bg_tertiary)
-                .inner_margin(Margin::symmetric(10, 4)),
-        )
-        .show(ctx, |ui| {
-            render_top_bar(ui, state, accounts, images, rt, on_image, &theme, &mut actions);
-        });
-
-    // 2. Leftmost Server Rail (68px)
-    egui::SidePanel::left("bc_server_rail")
-        .exact_width(68.0)
-        .resizable(false)
-        .frame(
-            Frame::NONE
-                .fill(theme.bg_tertiary)
-                .inner_margin(Margin::symmetric(6, 6)),
-        )
-        .show(ctx, |ui| {
-            render_server_rail(ui, state, images, rt, on_image, &theme, &mut actions);
-        });
-
-    // 3. Channel / DM Sidebar (238px)
-    egui::SidePanel::left("bc_channel_sidebar")
-        .exact_width(238.0)
-        .resizable(false)
-        .frame(Frame::NONE.fill(theme.bg_secondary))
-        .show(ctx, |ui| {
-            render_channel_sidebar(ui, state, config, images, rt, on_image, &theme, &mut actions);
-        });
-
-    // 4. Right Member List (232px when in a Guild & toggled ON)
-    if state.main_view == MainView::Chat && state.selected_guild_id.is_some() && state.show_member_list {
-        egui::SidePanel::right("bc_member_list")
-            .exact_width(232.0)
-            .resizable(false)
-            .frame(
-                Frame::NONE
-                    .fill(theme.bg_secondary)
-                    .inner_margin(Margin::symmetric(8, 10)),
-            )
-            .show(ctx, |ui| {
-                render_member_list(ui, state, images, rt, on_image, &theme, &mut actions);
-            });
+    // 2. Full-Window Discord-Style Settings View
+    if state.show_settings {
+        render_settings_view(ctx, state, config, accounts, &mut actions, factory_chord);
+        return actions;
     }
 
-    // 5. Center Main Area (Chat / Friends / Quests)
-    egui::CentralPanel::default()
-        .frame(Frame::NONE.fill(theme.bg_primary))
-        .show(ctx, |ui| match state.main_view {
-            MainView::Chat => {
-                render_chat_panel(ui, state, config, images, rt, on_image, &theme, &mut actions);
-            }
-            MainView::Friends => {
-                render_friends_panel(ui, state, images, rt, on_image, &theme, &mut actions);
-            }
-            MainView::Quests => {
-                render_quests_panel(ui, state, &theme, &mut actions);
-            }
-        });
+    // 3. Slim Top Bar (Discord Desktop Visual Refresh chrome)
+    render_top_bar(ctx, state, &mut actions);
 
-    // 6. Floating Popouts (Account Switcher, Status Menu, Profile Card, Pins, Search, Settings Modal)
+    // 4. Leftmost Guild Icon Rail (68px)
+    render_guild_rail(ctx, state, images, rt, on_image, &mut actions, factory_chord);
+
+    // 5. Channel / DM Sidebar (246px) with 100% pinned bottom floating User Dock
+    render_channel_sidebar(ctx, state, config, images, rt, on_image, &mut actions);
+
+    // 6. Right Member List (only in Guild Chat when toggled on)
+    if state.main_view == MainView::Chat
+        && state.selected_guild_id.is_some()
+        && state.show_member_list
+    {
+        render_member_list(ctx, state, images, rt, on_image, &mut actions);
+    }
+
+    // 7. Main Center Panel (Chat, Friends, or Quests)
+    render_center_panel(ctx, state, config, images, rt, on_image, &mut actions);
+
+    // 8. Floating Popouts & Dimmed-Backdrop Profile Card
     if state.show_account_menu {
-        render_account_menu(ctx, state, accounts, &theme, &mut actions);
+        render_account_switcher_popout(ctx, state, accounts, &mut actions, factory_chord);
     }
     if state.show_status_menu {
-        render_status_menu(ctx, state, &theme, &mut actions);
-    }
-    if state.active_profile.is_some() {
-        render_profile_card(ctx, state, images, rt, on_image, &theme, &mut actions);
+        render_status_popout(ctx, state, &mut actions);
     }
     if state.show_pins {
-        render_pins_window(ctx, state, &theme, &mut actions);
+        render_pins_popout(ctx, state);
     }
     if state.show_search_results {
-        render_search_window(ctx, state, &theme, &mut actions);
+        render_search_popout(ctx, state);
     }
-    if state.show_settings {
-        render_settings_modal(ctx, state, config, accounts, &theme, &mut actions);
+    if state.active_profile.is_some() {
+        render_profile_card_overlay(ctx, state, images, rt, on_image, &mut actions);
     }
 
     actions
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_top_bar<F>(
-    ui: &mut Ui,
-    state: &mut BuffCordUiState,
-    accounts: &AccountStore,
-    images: &mut ImageCache,
-    rt: &tokio::runtime::Handle,
-    on_image: &F,
-    theme: &BuffCordTheme,
-    actions: &mut Vec<UiAction>,
-) where
-    F: Fn(DecodedImage) + Clone + Send + 'static,
-{
-    ui.horizontal_centered(|ui| {
-        // Brand mark
-        let (logo_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-        paint_icon(ui.painter(), logo_rect, VectorIcon::Lightning, theme.accent);
-        ui.add_space(4.0);
+// ============================================================================
+// 1. SLIM DISCORD DESKTOP TOP BAR
+// ============================================================================
 
-        // Account Switcher trigger
-        let active_name: String = state
-            .self_user
-            .as_ref()
-            .map(|u| u.display_name().to_string())
-            .or_else(|| accounts.active_account().map(crate::accounts::AccountEntry::display_name))
-            .unwrap_or_else(|| "Account".to_string());
-
-        let av_tex = state
-            .self_user
-            .as_ref()
-            .and_then(|u| u.avatar_url(32))
-            .and_then(|url| images.get_or_request(&url, ImageKind::Avatar, rt, on_image.clone()));
-        let seed = state
-            .self_user
-            .as_ref()
-            .map(|u| u.id.as_str())
-            .unwrap_or("0");
-        let init: String = active_name.chars().take(1).collect::<String>().to_uppercase();
-
-        let btn_resp = Frame::NONE
-            .fill(if state.show_account_menu {
-                theme.bg_modifier_selected
-            } else {
-                Color32::TRANSPARENT
-            })
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(6, 2))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let _ = paint_avatar(ui, 18.0, av_tex, seed, &init, None, theme);
-                    ui.label(
-                        RichText::new(&active_name)
-                            .size(12.5)
-                            .strong()
-                            .color(theme.text_header),
-                    );
-                    ui.label(RichText::new("v").size(10.0).color(theme.text_muted));
-                });
-            })
-            .response
-            .interact(Sense::click());
-        if btn_resp.clicked() {
-            state.show_account_menu = !state.show_account_menu;
-        }
-
-        ui.add_space(6.0);
-
-        // Live Total RAM Readout (matches Task Manager!)
-        let ram_text = format!("{} MB", state.ram.total_mb);
-        let ram_color = if state.ram.total_mb <= 50 {
-            theme.green
-        } else if state.ram.total_mb <= 120 {
-            theme.yellow
-        } else {
-            theme.text_muted
-        };
-        Frame::NONE
-            .fill(theme.bg_secondary)
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(7, 2))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(ram_text)
-                        .size(11.5)
-                        .strong()
-                        .color(ram_color),
+fn render_top_bar(ctx: &egui::Context, state: &mut BuffCordUiState, actions: &mut Vec<UiAction>) {
+    let theme = state.theme.clone();
+    egui::TopBottomPanel::top("bc_top_bar")
+        .exact_height(32.0)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(theme.bg_tertiary)
+                .inner_margin(Margin::symmetric(12, 4)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                // Brand emblem + title
+                let (ico_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(ico_rect, CornerRadius::same(4), theme.accent);
+                paint_icon(
+                    ui.painter(),
+                    ico_rect.shrink(3.0),
+                    VectorIcon::Lightning,
+                    Color32::WHITE,
                 );
-            })
-            .response
-            .on_hover_text(format!(
-                "Live Total RAM: {} MB across {} process(es)\nPure-Rust Core: {} MB | On-Demand Call WebView: {} MB",
-                state.ram.total_mb, state.ram.process_count, state.ram.host_mb, state.ram.webview_mb
-            ));
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("BuffCord")
+                        .strong()
+                        .size(12.5)
+                        .color(theme.text_header),
+                );
 
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(&state.gateway_status)
-                .size(11.0)
-                .color(if state.gateway_status == "Connected" {
-                    theme.text_muted
+                // Connection status chip
+                let is_connected = state.gateway_status == "Connected";
+                let is_err = state.gateway_status.contains("failed")
+                    || state.gateway_status.contains("error")
+                    || state.gateway_status.contains("closed");
+                let dot_color = if is_connected {
+                    theme.green
+                } else if is_err {
+                    theme.red
                 } else {
                     theme.yellow
-                }),
-        );
+                };
 
-        // Center title & banner notice
-        if let Some((notice, _)) = &state.banner_notice {
-            ui.add_space(12.0);
-            ui.label(RichText::new(notice).size(12.0).color(theme.accent));
-        }
-
-        // Right-aligned controls
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if icon_button(
-                ui,
-                VectorIcon::Gear,
-                26.0,
-                state.show_settings,
-                "BuffCord Settings (Ctrl+Shift+B)",
-                theme,
-            )
-            .clicked()
-            {
-                state.show_settings = !state.show_settings;
-            }
-            if icon_button(
-                ui,
-                VectorIcon::Power,
-                26.0,
-                false,
-                "Strip to Game Mode now (~5-10 MB RAM, instant resume)",
-                theme,
-            )
-            .clicked()
-            {
-                actions.push(UiAction::StripNow);
-            }
-            if icon_button(
-                ui,
-                VectorIcon::Quest,
-                26.0,
-                state.main_view == MainView::Quests,
-                "Discord Quests",
-                theme,
-            )
-            .clicked()
-            {
-                state.main_view = MainView::Quests;
-                actions.push(UiAction::LoadQuests);
-            }
-
-            if state.call_window_open {
-                let elapsed = state
-                    .call_started_at
-                    .map(|t| {
-                        let s = t.elapsed().as_secs();
-                        format!(" {:02}:{:02}", s / 60, s % 60)
-                    })
-                    .unwrap_or_default();
-                let resp = Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(0x23, 0xA5, 0x5A, 0x35))
-                    .corner_radius(CornerRadius::same(4))
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(Color32::from_rgb(0x1B, 0x1C, 0x22))
+                    .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(8, 2))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("Call-Safe: {}{elapsed}  [End]", state.call_label))
-                                .size(11.5)
-                                .strong()
-                                .color(theme.green),
-                        );
-                    })
-                    .response
-                    .interact(Sense::click());
-                if resp.clicked() {
-                    actions.push(UiAction::CloseCallWindow);
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_r.center(), 3.2, dot_color);
+                            ui.label(
+                                RichText::new(&state.gateway_status)
+                                    .size(11.0)
+                                    .color(if is_connected {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_normal
+                                    }),
+                            );
+                        });
+                    });
+
+                if let Some((notice, _)) = &state.banner_notice {
+                    ui.add_space(6.0);
+                    pill_badge(
+                        ui,
+                        notice,
+                        Color32::from_rgb(0x28, 0x2C, 0x4C),
+                        theme.mention_fg,
+                    );
                 }
-            }
+
+                // Right-aligned telemetry + quick action icons
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                    if icon_button(
+                        ui,
+                        VectorIcon::Gear,
+                        24.0,
+                        state.show_settings,
+                        "BuffCord Settings",
+                        &theme,
+                    )
+                    .clicked()
+                    {
+                        state.show_settings = true;
+                    }
+
+                    if icon_button(
+                        ui,
+                        VectorIcon::Power,
+                        24.0,
+                        false,
+                        "Strip to Game Mode (hide UI to tray & trim RAM)",
+                        &theme,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::StripNow);
+                    }
+
+                    // Live RAM telemetry chip
+                    let ram_mb = state.ram.total_mb;
+                    let (ram_bg, ram_fg) = if ram_mb < 55 {
+                        (Color32::from_rgb(0x16, 0x2C, 0x20), Color32::from_rgb(0x57, 0xF2, 0x87))
+                    } else if ram_mb < 120 {
+                        (Color32::from_rgb(0x2D, 0x26, 0x16), theme.yellow)
+                    } else {
+                        (Color32::from_rgb(0x32, 0x19, 0x1B), theme.red)
+                    };
+                    let ram_label = if state.call_window_open {
+                        format!("{ram_mb} MB (In Call)")
+                    } else {
+                        format!("{ram_mb} MB RAM")
+                    };
+                    pill_badge(ui, &ram_label, ram_bg, ram_fg);
+                });
+            });
         });
-    });
 }
 
-fn render_server_rail<F>(
-    ui: &mut Ui,
+// ============================================================================
+// 2. LEFTMOST GUILD ICON RAIL (68px)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn render_guild_rail<F>(
+    ctx: &egui::Context,
     state: &mut BuffCordUiState,
     images: &mut ImageCache,
     rt: &tokio::runtime::Handle,
     on_image: &F,
-    theme: &BuffCordTheme,
     actions: &mut Vec<UiAction>,
+    factory_chord: bool,
 ) where
-    F: Fn(DecodedImage) + Clone + Send + 'static,
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
 {
-    ScrollArea::vertical()
-        .id_salt("bc_guild_scroll")
-        .show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                // Home / Direct Messages button
-                let dm_active = state.selected_guild_id.is_none();
-                let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::click());
-                let fill = if dm_active || resp.hovered() {
-                    theme.accent
+    let theme = state.theme.clone();
+    egui::SidePanel::left("bc_guild_rail")
+        .exact_width(68.0)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(theme.bg_tertiary)
+                .inner_margin(Margin::symmetric(0, 8)),
+        )
+        .show(ctx, |ui| {
+            // Home / Direct Messages icon
+            let is_home = state.selected_guild_id.is_none();
+            let home_resp = paint_guild_pill(
+                ui,
+                is_home,
+                false,
+                0,
+                None,
+                None,
+                true,
+                "Direct Messages & Friends",
+                &theme,
+            );
+            if home_resp.clicked() {
+                state.selected_guild_id = None;
+                state.main_view = if state.selected_channel_id.is_some()
+                    && state
+                        .dm_channels
+                        .iter()
+                        .any(|c| Some(c.id.as_str()) == state.selected_channel_id.as_deref())
+                {
+                    MainView::Chat
                 } else {
-                    theme.bg_primary
+                    MainView::Friends
                 };
-                let radius = if dm_active || resp.hovered() { 14 } else { 23 };
-                ui.painter().rect_filled(rect, CornerRadius::same(radius), fill);
-                paint_icon(ui.painter(), rect.shrink(11.0), VectorIcon::Lightning, Color32::WHITE);
-                if dm_active {
-                    let pill = egui::Rect::from_min_size(pos2(rect.min.x - 8.0, rect.min.y + 8.0), vec2(4.0, 30.0));
-                    ui.painter().rect_filled(pill, CornerRadius::same(2), Color32::WHITE);
-                }
-                if resp.on_hover_text("Direct Messages & Friends").clicked() {
-                    state.selected_guild_id = None;
-                    if state.selected_channel_id.is_none() {
-                        state.main_view = MainView::Friends;
+            }
+
+            ui.add_space(6.0);
+            // Crisp centered 32px divider bar
+            let (div_r, _) = ui.allocate_exact_size(vec2(68.0, 2.0), Sense::hover());
+            ui.painter().line_segment(
+                [
+                    pos2(div_r.center().x - 16.0, div_r.center().y),
+                    pos2(div_r.center().x + 16.0, div_r.center().y),
+                ],
+                Stroke::new(1.5_f32, theme.border_subtle),
+            );
+            ui.add_space(6.0);
+
+            // Scrollable server list (leaves space at bottom for + / Factory Reset button)
+            let bottom_btn_h = 56.0;
+            let scroll_h = (ui.available_height() - bottom_btn_h).max(60.0);
+
+            ScrollArea::vertical()
+                .id_salt("bc_guild_rail_scroll")
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    struct GuildRailItem {
+                        id: String,
+                        name: String,
+                        icon_url: Option<String>,
+                        initials: String,
+                        channel_ids: Vec<String>,
                     }
-                }
+                    let guilds_snapshot: Vec<GuildRailItem> = state
+                        .guilds
+                        .iter()
+                        .map(|g| GuildRailItem {
+                            id: g.id.clone(),
+                            name: g.name.clone(),
+                            icon_url: g.icon_url(),
+                            initials: g.initials(),
+                            channel_ids: g.channels.iter().map(|c| c.id.clone()).collect(),
+                        })
+                        .collect();
 
-                ui.add_space(6.0);
-                let (sep, _) = ui.allocate_exact_size(vec2(32.0, 2.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(sep, CornerRadius::same(1), theme.border_subtle);
-                ui.add_space(6.0);
+                    for item in guilds_snapshot {
+                        let GuildRailItem {
+                            id: gid,
+                            name: gname,
+                            icon_url,
+                            initials,
+                            channel_ids: ch_ids,
+                        } = item;
+                        let selected = state.selected_guild_id.as_deref() == Some(gid.as_str());
+                        let mut unread = false;
+                        let mut mentions = 0u32;
+                        for cid in &ch_ids {
+                            if state.read_state.is_unread(cid) {
+                                unread = true;
+                            }
+                            mentions += state.read_state.mentions(cid);
+                        }
+                        let tex = icon_url.as_deref().and_then(|url| {
+                            images
+                                .get_or_request(url, ImageKind::ServerIcon, rt, on_image.clone())
+                                .cloned()
+                        });
 
-                // Guild Icons
-                let guild_ids_info: Vec<(String, String, Option<String>, String, u32, bool)> = state
-                    .guilds
-                    .iter()
-                    .map(|g| {
-                        let mentions: u32 = g
-                            .channels
-                            .iter()
-                            .filter_map(|c| state.read_state.mention_counts.get(&c.id))
-                            .sum();
-                        let unread = g
-                            .channels
-                            .iter()
-                            .any(|c| state.read_state.unread_channels.contains(&c.id));
-                        (
-                            g.id.clone(),
-                            g.name.clone(),
-                            g.icon_url(),
-                            g.initials(),
-                            mentions,
+                        let resp = paint_guild_pill(
+                            ui,
+                            selected,
                             unread,
-                        )
-                    })
-                    .collect();
-
-                for (gid, name, icon_url, initials, mentions, unread) in guild_ids_info {
-                    let active = state.selected_guild_id.as_deref() == Some(gid.as_str());
-                    let (rect, resp) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::click());
-                    let hovered = resp.hovered();
-                    let radius = if active || hovered { 14 } else { 23 };
-
-                    let tex = icon_url.as_deref().and_then(|u| {
-                        images.get_or_request(u, ImageKind::ServerIcon, rt, on_image.clone())
-                    });
-
-                    if let Some(t) = tex {
-                        ui.painter().image(
-                            t.id(),
-                            rect,
-                            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                            Color32::WHITE,
+                            mentions,
+                            tex.as_ref(),
+                            Some(initials.as_str()),
+                            false,
+                            &gname,
+                            &theme,
                         );
-                    } else {
-                        let bg = if active || hovered {
-                            theme.accent
-                        } else {
-                            theme.bg_primary
-                        };
-                        ui.painter().rect_filled(rect, CornerRadius::same(radius), bg);
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            &initials,
-                            FontId::proportional(14.0),
-                            Color32::WHITE,
-                        );
-                    }
-
-                    // Active / unread pill on left edge
-                    if active {
-                        let pill = egui::Rect::from_min_size(
-                            pos2(rect.min.x - 8.0, rect.min.y + 6.0),
-                            vec2(4.0, 34.0),
-                        );
-                        ui.painter().rect_filled(pill, CornerRadius::same(2), Color32::WHITE);
-                    } else if unread || mentions > 0 {
-                        let pill = egui::Rect::from_min_size(
-                            pos2(rect.min.x - 8.0, rect.center().y - 4.0),
-                            vec2(4.0, 8.0),
-                        );
-                        ui.painter().rect_filled(pill, CornerRadius::same(2), Color32::WHITE);
-                    }
-
-                    // Red mention badge
-                    if mentions > 0 {
-                        let badge = egui::Rect::from_center_size(
-                            pos2(rect.max.x - 4.0, rect.max.y - 4.0),
-                            vec2(18.0, 16.0),
-                        );
-                        ui.painter()
-                            .rect_filled(badge.expand(2.0), CornerRadius::same(8), theme.bg_tertiary);
-                        ui.painter().rect_filled(badge, CornerRadius::same(7), theme.red);
-                        ui.painter().text(
-                            badge.center(),
-                            Align2::CENTER_CENTER,
-                            if mentions > 99 { "99+".to_string() } else { mentions.to_string() },
-                            FontId::proportional(10.0),
-                            Color32::WHITE,
-                        );
-                    }
-
-                    if resp.on_hover_text(&name).clicked() {
-                        state.selected_guild_id = Some(gid.clone());
-                        state.main_view = MainView::Chat;
-                        // Pick first text channel in guild immediately
-                        if let Some(g) = state.guilds.iter().find(|x| x.id == gid) {
-                            if let Some(first_ch) = g.channels.iter().find(|c| c.is_text_like()) {
-                                let cid = first_ch.id.clone();
+                        if resp.clicked() {
+                            state.selected_guild_id = Some(gid.clone());
+                            state.main_view = MainView::Chat;
+                            let first_text = state
+                                .guilds
+                                .iter()
+                                .find(|g| g.id == gid)
+                                .and_then(|g| g.channels.iter().find(|c| c.is_text_like()))
+                                .map(|c| c.id.clone());
+                            if let Some(cid) = first_text {
                                 state.selected_channel_id = Some(cid.clone());
                                 state.scroll_to_bottom = true;
                                 actions.push(UiAction::SelectChannel {
                                     guild_id: Some(gid),
                                     channel_id: cid,
                                 });
+                            } else {
+                                state.selected_channel_id = None;
+                                actions.push(UiAction::FetchGuildChannels(gid));
                             }
                         }
                     }
-                    ui.add_space(6.0);
+                });
+
+            // Bottom pinned Add Account / Factory Reset circle button
+            ui.add_space(6.0);
+            let (row_r, _) = ui.allocate_exact_size(vec2(68.0, 44.0), Sense::hover());
+            let btn_rect = Rect::from_center_size(row_r.center(), vec2(44.0, 44.0));
+            let resp = ui
+                .interact(btn_rect, Id::new("bc_rail_add_acc"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let hovered = resp.hovered();
+            let (bg, fg, icon, tip) = if factory_chord {
+                (
+                    theme.red,
+                    Color32::WHITE,
+                    VectorIcon::Trash,
+                    "FACTORY RESET BUFFCORD (Ctrl+Shift+Alt held) — wipe all local accounts, settings & cache",
+                )
+            } else if hovered {
+                (
+                    theme.green,
+                    Color32::WHITE,
+                    VectorIcon::Plus,
+                    "Add Discord Account (hold Ctrl+Shift+Alt to Factory Reset BuffCord)",
+                )
+            } else {
+                (
+                    Color32::from_rgb(0x23, 0x24, 0x2B),
+                    theme.green,
+                    VectorIcon::Plus,
+                    "Add Discord Account (hold Ctrl+Shift+Alt to Factory Reset BuffCord)",
+                )
+            };
+            let radius = if hovered || factory_chord { 14 } else { 22 };
+            ui.painter()
+                .rect_filled(btn_rect, CornerRadius::same(radius), bg);
+            paint_icon(ui.painter(), btn_rect.shrink(12.0), icon, fg);
+            if resp.on_hover_text(tip).clicked() {
+                if factory_chord {
+                    actions.push(UiAction::FactoryReset);
+                } else {
+                    actions.push(UiAction::StartAddAccount);
                 }
-            });
+            }
         });
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_channel_sidebar<F>(
+fn paint_guild_pill(
     ui: &mut Ui,
-    state: &mut BuffCordUiState,
-    config: &BuffCordConfig,
-    images: &mut ImageCache,
-    rt: &tokio::runtime::Handle,
-    on_image: &F,
-    theme: &BuffCordTheme,
-    actions: &mut Vec<UiAction>,
-) where
-    F: Fn(DecodedImage) + Clone + Send + 'static,
-{
-    let total_rect = ui.available_rect_before_wrap();
-    let user_panel_h = 54.0;
-
-    // Top scrollable channels / DMs list
-    let list_h = (total_rect.height() - user_panel_h).max(60.0);
-    ui.allocate_ui(vec2(total_rect.width(), list_h), |ui| {
-        if let Some(gid) = state.selected_guild_id.clone() {
-            render_guild_channels(ui, state, config, &gid, theme, actions);
-        } else {
-            render_dm_sidebar(ui, state, config, images, rt, on_image, theme, actions);
-        }
-    });
-
-    // Bottom User Panel (fixed 54px, Discord #232428)
-    Frame::NONE
-        .fill(theme.bg_user_panel)
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_min_height(user_panel_h - 16.0);
-            ui.horizontal_centered(|ui| {
-                let (uid, dname, uname, av_url) = state
-                    .self_user
-                    .as_ref()
-                    .map(|u| {
-                        (
-                            u.id.clone(),
-                            u.display_name().to_string(),
-                            u.username.clone(),
-                            u.avatar_url(64),
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        ("0".to_string(), "BuffCord".to_string(), "offline".to_string(), None)
-                    });
-                let init: String = dname.chars().take(1).collect::<String>().to_uppercase();
-                let tex = av_url.as_deref().and_then(|u| {
-                    images.get_or_request(u, ImageKind::Avatar, rt, on_image.clone())
-                });
-                let av_resp = paint_avatar(
-                    ui,
-                    34.0,
-                    tex,
-                    &uid,
-                    &init,
-                    Some((state.self_status, theme.bg_user_panel)),
-                    theme,
-                );
-                if av_resp
-                    .on_hover_text(format!("Status: {} (click to change)", state.self_status.label()))
-                    .clicked()
-                {
-                    state.show_status_menu = !state.show_status_menu;
-                }
-
-                ui.add_space(6.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(
-                        RichText::new(truncate_str(&dname, 16))
-                            .size(13.0)
-                            .strong()
-                            .color(theme.text_header),
-                    );
-                    ui.label(
-                        RichText::new(format!("@{}", truncate_str(&uname, 16)))
-                            .size(11.0)
-                            .color(theme.text_muted),
-                    );
-                });
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(ui, VectorIcon::Gear, 28.0, state.show_settings, "Settings", theme)
-                        .clicked()
-                    {
-                        state.show_settings = !state.show_settings;
-                    }
-                });
-            });
-        });
-}
-
-struct DmRow {
-    cid: String,
-    name: String,
-    av_url: Option<String>,
-    init: String,
-    peer_id: Option<String>,
-    mentions: u32,
+    selected: bool,
     unread: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_dm_sidebar<F>(
-    ui: &mut Ui,
-    state: &mut BuffCordUiState,
-    config: &BuffCordConfig,
-    images: &mut ImageCache,
-    rt: &tokio::runtime::Handle,
-    on_image: &F,
+    mentions: u32,
+    tex: Option<&egui::TextureHandle>,
+    initials: Option<&str>,
+    is_home: bool,
+    tooltip: &str,
     theme: &BuffCordTheme,
-    actions: &mut Vec<UiAction>,
-) where
-    F: Fn(DecodedImage) + Clone + Send + 'static,
-{
-    Frame::NONE
-        .inner_margin(Margin::symmetric(10, 10))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("Direct Messages")
-                    .size(14.5)
-                    .strong()
-                    .color(theme.text_header),
-            );
-        });
-    ui.separator();
-
-    ScrollArea::vertical()
-        .id_salt("bc_dm_list")
-        .show(ui, |ui| {
-            Frame::NONE.inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
-                // Friends tab button
-                let f_active = state.main_view == MainView::Friends;
-                if sidebar_nav_row(ui, "Friends", VectorIcon::Users, f_active, theme).clicked() {
-                    state.main_view = MainView::Friends;
-                }
-                let q_active = state.main_view == MainView::Quests;
-                if sidebar_nav_row(ui, "Quests", VectorIcon::Quest, q_active, theme).clicked() {
-                    state.main_view = MainView::Quests;
-                    actions.push(UiAction::LoadQuests);
-                }
-
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("DIRECT MESSAGES")
-                        .size(11.0)
-                        .strong()
-                        .color(theme.text_muted),
-                );
-                ui.add_space(4.0);
-
-                let turbo = config.is_plugin_enabled("turbo_cache");
-                let dms: Vec<DmRow> = state
-                    .dm_channels
-                    .iter()
-                    .map(|c| {
-                        let peer = c.recipients.first();
-                        let av_url = peer.and_then(|u| u.avatar_url(64));
-                        let peer_id = peer.map(|u| u.id.clone());
-                        let name = c.display_name();
-                        let init: String = name.chars().take(1).collect::<String>().to_uppercase();
-                        let mentions = state.read_state.mention_counts.get(&c.id).copied().unwrap_or(0);
-                        let unread = state.read_state.unread_channels.contains(&c.id);
-                        DmRow {
-                            cid: c.id.clone(),
-                            name,
-                            av_url,
-                            init,
-                            peer_id,
-                            mentions,
-                            unread,
-                        }
-                    })
-                    .collect();
-
-                for DmRow {
-                    cid,
-                    name,
-                    av_url,
-                    init,
-                    peer_id,
-                    mentions,
-                    unread,
-                } in dms
-                {
-                    let selected = state.main_view == MainView::Chat
-                        && state.selected_channel_id.as_deref() == Some(cid.as_str());
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
-                    let hovered = resp.hovered();
-                    if selected || hovered {
-                        let fill = if selected {
-                            theme.bg_modifier_selected
-                        } else {
-                            theme.bg_modifier_hover
-                        };
-                        ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
-                    }
-
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 4.0))));
-                    child.horizontal_centered(|ui| {
-                        let tex = av_url.as_deref().and_then(|u| {
-                            images.get_or_request(u, ImageKind::Avatar, rt, on_image.clone())
-                        });
-                        let st = peer_id
-                            .as_deref()
-                            .and_then(|id| state.presences.get(id))
-                            .map(|p| p.status)
-                            .unwrap_or(PresenceStatus::Offline);
-                        let seed = peer_id.as_deref().unwrap_or(&cid);
-                        let _ = paint_avatar(
-                            ui,
-                            28.0,
-                            tex,
-                            seed,
-                            &init,
-                            Some((st, theme.bg_secondary)),
-                            theme,
-                        );
-                        ui.add_space(6.0);
-                        let txt_col = if selected || unread || mentions > 0 {
-                            theme.text_header
-                        } else {
-                            theme.text_muted
-                        };
-                        ui.label(
-                            RichText::new(truncate_str(&name, 20))
-                                .size(13.5)
-                                .color(txt_col),
-                        );
-                        if mentions > 0 {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                Frame::NONE
-                                    .fill(theme.red)
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(5, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(mentions.to_string())
-                                                .size(10.5)
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        );
-                                    });
-                            });
-                        }
-                    });
-
-                    if hovered && turbo && !state.messages.contains_key(&cid) {
-                        actions.push(UiAction::PrefetchChannel(cid.clone()));
-                    }
-                    if resp.clicked() {
-                        state.main_view = MainView::Chat;
-                        state.selected_guild_id = None;
-                        state.selected_channel_id = Some(cid.clone());
-                        state.scroll_to_bottom = true;
-                        actions.push(UiAction::SelectChannel {
-                            guild_id: None,
-                            channel_id: cid,
-                        });
-                    }
-                }
-            });
-        });
-}
-
-fn render_guild_channels(
-    ui: &mut Ui,
-    state: &mut BuffCordUiState,
-    config: &BuffCordConfig,
-    gid: &str,
-    theme: &BuffCordTheme,
-    actions: &mut Vec<UiAction>,
-) {
-    let Some(guild) = state.guilds.iter().find(|g| g.id == gid).cloned() else {
-        return;
-    };
-
-    // Server Header
-    Frame::NONE
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(truncate_str(&guild.name, 24))
-                        .size(14.5)
-                        .strong()
-                        .color(theme.text_header),
-                );
-            });
-        });
-    ui.separator();
-
-    let turbo = config.is_plugin_enabled("turbo_cache");
-
-    // Group channels by category
-    let mut categories: Vec<&DiscordChannel> = guild.channels.iter().filter(|c| c.is_category()).collect();
-    categories.sort_by_key(|c| c.position);
-
-    let mut uncategorized: Vec<&DiscordChannel> = guild
-        .channels
-        .iter()
-        .filter(|c| !c.is_category() && c.parent_id.is_none())
-        .collect();
-    uncategorized.sort_by_key(|c| c.position);
-
-    ScrollArea::vertical()
-        .id_salt(("bc_guild_channels", gid))
-        .show(ui, |ui| {
-            Frame::NONE.inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
-                for ch in uncategorized {
-                    render_single_channel_row(ui, state, &guild, ch, turbo, theme, actions);
-                }
-
-                for cat in categories {
-                    let collapsed = state.collapsed_categories.contains(&cat.id);
-                    ui.add_space(8.0);
-                    let arrow = if collapsed { ">" } else { "v" };
-                    let cat_resp = ui
-                        .add(
-                            egui::Label::new(
-                                RichText::new(format!("{arrow} {}", cat.name.to_uppercase()))
-                                    .size(11.0)
-                                    .strong()
-                                    .color(theme.text_muted),
-                            )
-                            .sense(Sense::click()),
-                        );
-                    if cat_resp.clicked() {
-                        if collapsed {
-                            state.collapsed_categories.remove(&cat.id);
-                        } else {
-                            state.collapsed_categories.insert(cat.id.clone());
-                        }
-                    }
-
-                    if !collapsed {
-                        let mut children: Vec<&DiscordChannel> = guild
-                            .channels
-                            .iter()
-                            .filter(|c| !c.is_category() && c.parent_id.as_deref() == Some(&cat.id))
-                            .collect();
-                        children.sort_by_key(|c| (c.is_voice_like(), c.position));
-                        for ch in children {
-                            render_single_channel_row(ui, state, &guild, ch, turbo, theme, actions);
-                        }
-                    }
-                }
-            });
-        });
-}
-
-fn render_single_channel_row(
-    ui: &mut Ui,
-    state: &mut BuffCordUiState,
-    guild: &DiscordGuild,
-    ch: &DiscordChannel,
-    turbo: bool,
-    theme: &BuffCordTheme,
-    actions: &mut Vec<UiAction>,
-) {
-    let selected = state.main_view == MainView::Chat
-        && state.selected_channel_id.as_deref() == Some(ch.id.as_str());
-    let unread = state.read_state.unread_channels.contains(&ch.id);
-    let mentions = state.read_state.mention_counts.get(&ch.id).copied().unwrap_or(0);
-
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+) -> egui::Response {
+    let (row_rect, resp) = ui.allocate_exact_size(vec2(68.0, 44.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let hovered = resp.hovered();
-    if selected || hovered {
-        let fill = if selected {
-            theme.bg_modifier_selected
+    let p = ui.painter();
+
+    // Official Discord left pill indicator
+    if selected || hovered || unread {
+        let pill_h = if selected {
+            34.0
+        } else if hovered {
+            18.0
         } else {
-            theme.bg_modifier_hover
+            8.0
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+        let pill = Rect::from_min_size(
+            pos2(row_rect.min.x, row_rect.center().y - pill_h * 0.5),
+            vec2(4.0, pill_h),
+        );
+        p.rect_filled(
+            pill,
+            CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: 4,
+                se: 4,
+            },
+            theme.text_header,
+        );
     }
 
-    if unread && !selected {
-        let dot = egui::Rect::from_center_size(pos2(rect.min.x - 4.0, rect.center().y), vec2(4.0, 8.0));
-        ui.painter().rect_filled(dot, CornerRadius::same(2), Color32::WHITE);
+    let icon_rect = Rect::from_center_size(row_rect.center(), vec2(44.0, 44.0));
+    let rounding = if selected || hovered { 14 } else { 22 };
+
+    if let Some(t) = tex {
+        p.rect_filled(
+            icon_rect,
+            CornerRadius::same(rounding),
+            Color32::from_rgb(0x23, 0x24, 0x2B),
+        );
+        p.image(
+            t.id(),
+            icon_rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        let fill = if selected || hovered {
+            theme.accent
+        } else {
+            Color32::from_rgb(0x23, 0x24, 0x2B)
+        };
+        p.rect_filled(icon_rect, CornerRadius::same(rounding), fill);
+        if is_home {
+            paint_icon(
+                p,
+                icon_rect.shrink(11.0),
+                VectorIcon::Lightning,
+                Color32::WHITE,
+            );
+        } else if let Some(init) = initials {
+            p.text(
+                icon_rect.center(),
+                Align2::CENTER_CENTER,
+                init,
+                FontId::proportional(14.5),
+                if selected || hovered {
+                    Color32::WHITE
+                } else {
+                    theme.text_normal
+                },
+            );
+        }
     }
-
-    let icon_rect = egui::Rect::from_min_size(pos2(rect.min.x + 8.0, rect.center().y - 7.5), vec2(15.0, 15.0));
-    let icon_kind = if ch.is_voice_like() {
-        VectorIcon::Speaker
-    } else {
-        VectorIcon::Hash
-    };
-    let text_col = if selected || unread || mentions > 0 {
-        theme.text_header
-    } else if hovered {
-        theme.text_normal
-    } else {
-        theme.text_muted
-    };
-    paint_icon(ui.painter(), icon_rect, icon_kind, theme.text_muted);
-
-    ui.painter().text(
-        pos2(icon_rect.max.x + 6.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        truncate_str(&ch.display_name(), 22),
-        FontId::proportional(13.5),
-        text_col,
-    );
 
     if mentions > 0 {
-        let badge = egui::Rect::from_center_size(pos2(rect.max.x - 14.0, rect.center().y), vec2(18.0, 16.0));
-        ui.painter().rect_filled(badge, CornerRadius::same(8), theme.red);
-        ui.painter().text(
-            badge.center(),
+        let label = if mentions > 99 {
+            "99+".to_string()
+        } else {
+            mentions.to_string()
+        };
+        let badge_w = (label.len() as f32 * 6.5 + 8.0).max(18.0);
+        let badge_rect = Rect::from_min_size(
+            pos2(icon_rect.max.x - badge_w + 3.0, icon_rect.max.y - 16.0),
+            vec2(badge_w, 16.0),
+        );
+        p.rect_filled(
+            badge_rect.expand(2.0),
+            CornerRadius::same(10),
+            theme.bg_tertiary,
+        );
+        p.rect_filled(badge_rect, CornerRadius::same(8), theme.red);
+        p.text(
+            badge_rect.center(),
             Align2::CENTER_CENTER,
-            mentions.to_string(),
-            FontId::proportional(10.5),
+            label,
+            FontId::proportional(10.0),
             Color32::WHITE,
         );
     }
 
-    if ch.is_voice_like() {
-        if resp
-            .on_hover_text("Click to join Voice / Video / Screen Share (on-demand Call Window)")
-            .clicked()
-        {
-            actions.push(UiAction::OpenCallWindow {
-                guild_id: Some(guild.id.clone()),
-                channel_id: ch.id.clone(),
-                label: ch.display_name(),
-            });
-        }
-        // Show connected voice participants cleanly below the voice channel
-        if let Some(uids) = guild.voice_members.get(&ch.id) {
-            for uid in uids {
-                let uname = guild
-                    .member_nicks
-                    .get(uid)
-                    .cloned()
-                    .or_else(|| state.users.get(uid).map(|u| u.display_name().to_string()))
-                    .unwrap_or_else(|| format!("User {}", &uid[..uid.len().min(6)]));
-                ui.horizontal(|ui| {
-                    ui.add_space(26.0);
-                    let (dot_r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                    ui.painter().circle_filled(dot_r.center(), 3.5, theme.green);
-                    if ui
-                        .add(
-                            egui::Label::new(
-                                RichText::new(truncate_str(&uname, 20))
-                                    .size(12.0)
-                                    .color(theme.text_muted),
-                            )
-                            .sense(Sense::click()),
-                        )
-                        .clicked()
-                    {
-                        actions.push(UiAction::OpenUserProfile {
-                            user_id: uid.clone(),
-                            guild_id: Some(guild.id.clone()),
-                        });
-                    }
+    resp.on_hover_text(tooltip)
+}
+
+// ============================================================================
+// 3. CHANNEL / DM SIDEBAR WITH 100% PINNED FLOATING USER DOCK
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn render_channel_sidebar<F>(
+    ctx: &egui::Context,
+    state: &mut BuffCordUiState,
+    config: &BuffCordConfig,
+    images: &mut ImageCache,
+    rt: &tokio::runtime::Handle,
+    on_image: &F,
+    actions: &mut Vec<UiAction>,
+) where
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
+{
+    let theme = state.theme.clone();
+    egui::SidePanel::left("bc_channel_sidebar")
+        .exact_width(246.0)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(theme.bg_secondary)
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                .corner_radius(CornerRadius {
+                    nw: 10,
+                    ne: 0,
+                    sw: 0,
+                    se: 0,
+                }),
+        )
+        .show(ctx, |ui| {
+            // A) Pinned Sidebar Header (48px exact)
+            egui::TopBottomPanel::top("bc_sb_header")
+                .exact_height(48.0)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(theme.bg_secondary)
+                        .inner_margin(Margin::symmetric(12, 8)),
+                )
+                .show_inside(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        if let Some(guild) = state.current_guild() {
+                            let name = guild.name.clone();
+                            let count = guild.channels.len();
+                            ui.label(
+                                RichText::new(name)
+                                    .strong()
+                                    .size(14.5)
+                                    .color(theme.text_header),
+                            );
+                            if count > 0 {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    pill_badge(
+                                        ui,
+                                        &format!("{count} ch"),
+                                        Color32::from_rgb(0x24, 0x25, 0x2D),
+                                        theme.text_muted,
+                                    );
+                                });
+                            }
+                        } else {
+                            // Sleek DM filter box
+                            Frame::new()
+                                .fill(theme.bg_tertiary)
+                                .corner_radius(CornerRadius::same(6))
+                                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        TextEdit::singleline(&mut state.dm_filter)
+                                            .frame(false)
+                                            .desired_width(ui.available_width())
+                                            .hint_text(
+                                                RichText::new("Find or start a conversation")
+                                                    .size(12.0)
+                                                    .color(theme.text_muted),
+                                            ),
+                                    );
+                                });
+                        }
+                    });
                 });
-            }
+
+            // B) Pinned Floating Bottom User Dock (62px exact — GUARANTEED pinned to bottom!)
+            egui::TopBottomPanel::bottom("bc_sb_user_dock")
+                .exact_height(62.0)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(theme.bg_secondary)
+                        .inner_margin(Margin::symmetric(8, 6)),
+                )
+                .show_inside(ui, |ui| {
+                    Frame::new()
+                        .fill(theme.bg_user_panel)
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_height(38.0);
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+
+                                let self_snap = state.self_user.clone();
+                                let (uid, dname, uname, av_url, init) = if let Some(u) = &self_snap
+                                {
+                                    (
+                                        u.id.clone(),
+                                        u.display_name().to_string(),
+                                        u.username.clone(),
+                                        u.avatar_url(64),
+                                        u.initial(),
+                                    )
+                                } else {
+                                    (
+                                        "0".to_string(),
+                                        "Connecting".to_string(),
+                                        "buffcord".to_string(),
+                                        None,
+                                        "B".to_string(),
+                                    )
+                                };
+
+                                let av_tex = av_url.as_deref().and_then(|url| {
+                                    images
+                                        .get_or_request(url, ImageKind::Avatar, rt, on_image.clone())
+                                        .cloned()
+                                });
+
+                                if paint_avatar(
+                                    ui,
+                                    32.0,
+                                    av_tex.as_ref(),
+                                    &uid,
+                                    &init,
+                                    Some((state.self_status, theme.bg_user_panel)),
+                                    &theme,
+                                )
+                                .on_hover_text("Change online status")
+                                .clicked()
+                                {
+                                    state.show_status_menu = !state.show_status_menu;
+                                    state.show_account_menu = false;
+                                }
+
+                                // Name + @username cleanly clipped so it NEVER overflows or splits
+                                let name_w = (ui.available_width() - 62.0).max(60.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(name_w, 34.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        let name_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(&dname)
+                                                        .strong()
+                                                        .size(12.5)
+                                                        .color(theme.text_header),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text("Switch Discord accounts");
+                                        if name_resp.clicked() {
+                                            state.show_account_menu = !state.show_account_menu;
+                                            state.show_status_menu = false;
+                                        }
+
+                                        let sub_text = format!("@{uname}");
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(sub_text)
+                                                    .size(10.5)
+                                                    .color(theme.text_muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+
+                                // Right-aligned dock icons (Account Switcher + Settings Gear)
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    if icon_button(
+                                        ui,
+                                        VectorIcon::Gear,
+                                        26.0,
+                                        state.show_settings,
+                                        "User & BuffCord Settings",
+                                        &theme,
+                                    )
+                                    .clicked()
+                                    {
+                                        state.show_settings = true;
+                                    }
+                                    if icon_button(
+                                        ui,
+                                        VectorIcon::Users,
+                                        26.0,
+                                        state.show_account_menu,
+                                        "Switch Accounts",
+                                        &theme,
+                                    )
+                                    .clicked()
+                                    {
+                                        state.show_account_menu = !state.show_account_menu;
+                                        state.show_status_menu = false;
+                                    }
+                                });
+                            });
+                        });
+                });
+
+            // C) Middle Scrollable Channel / DM List (guaranteed exact remaining height!)
+            egui::CentralPanel::default()
+                .frame(
+                    Frame::new()
+                        .fill(theme.bg_secondary)
+                        .inner_margin(Margin::symmetric(8, 4)),
+                )
+                .show_inside(ui, |ui| {
+                    hairline_h(ui, theme.border_subtle);
+                    ui.add_space(6.0);
+
+                    ScrollArea::vertical()
+                        .id_salt("bc_sb_list_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if state.selected_guild_id.is_none() {
+                                render_dm_sidebar_body(ui, state, images, rt, on_image, actions);
+                            } else {
+                                render_guild_sidebar_body(ui, state, config, actions);
+                            }
+                        });
+                });
+        });
+}
+
+fn render_dm_sidebar_body<F>(
+    ui: &mut Ui,
+    state: &mut BuffCordUiState,
+    images: &mut ImageCache,
+    rt: &tokio::runtime::Handle,
+    on_image: &F,
+    actions: &mut Vec<UiAction>,
+) where
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
+{
+    let theme = state.theme.clone();
+
+    // Friends & Quests nav buttons
+    let pending_count = state.relationships.iter().filter(|r| r.kind == 3).count();
+    let friends_active = state.main_view == MainView::Friends;
+    if sidebar_nav_row(
+        ui,
+        VectorIcon::Users,
+        "Friends",
+        friends_active,
+        if pending_count > 0 {
+            Some(pending_count as u32)
+        } else {
+            None
+        },
+        &theme,
+    )
+    .clicked()
+    {
+        state.main_view = MainView::Friends;
+    }
+
+    let quests_active = state.main_view == MainView::Quests;
+    if sidebar_nav_row(ui, VectorIcon::Quest, "Quests", quests_active, None, &theme).clicked() {
+        state.main_view = MainView::Quests;
+        if state.quests.is_empty() && !state.quests_loading {
+            state.quests_loading = true;
+            actions.push(UiAction::LoadQuests);
         }
-    } else {
-        if hovered && turbo && !state.messages.contains_key(&ch.id) {
-            actions.push(UiAction::PrefetchChannel(ch.id.clone()));
+    }
+
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("DIRECT MESSAGES")
+                .strong()
+                .size(10.5)
+                .color(theme.text_muted),
+        );
+    });
+    ui.add_space(4.0);
+
+    let filter = state.dm_filter.trim().to_lowercase();
+    let dms: Vec<DiscordChannel> = state
+        .dm_channels
+        .iter()
+        .filter(|dm| {
+            filter.is_empty()
+                || dm.display_name().to_lowercase().contains(&filter)
+                || dm
+                    .recipients
+                    .iter()
+                    .any(|r| r.username.to_lowercase().contains(&filter))
+        })
+        .cloned()
+        .collect();
+
+    if dms.is_empty() {
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            let msg = if state.dm_channels.is_empty() {
+                if state.gateway_status == "Connected" {
+                    "No direct messages yet"
+                } else {
+                    "Loading conversations..."
+                }
+            } else {
+                "No matching DMs"
+            };
+            ui.label(RichText::new(msg).size(12.0).color(theme.text_muted));
+        });
+        return;
+    }
+
+    for dm in dms {
+        let selected = state.main_view == MainView::Chat
+            && state.selected_guild_id.is_none()
+            && state.selected_channel_id.as_deref() == Some(dm.id.as_str());
+        let unread = state.read_state.is_unread(&dm.id);
+        let mentions = state.read_state.mentions(&dm.id);
+        let title = dm.display_name();
+
+        let (peer_id, av_url, init, peer_status, subtitle) = if let Some(r) = dm.recipients.first()
+        {
+            let pres = state.presences.get(&r.id);
+            let st = pres.map(|p| p.status).unwrap_or(PresenceStatus::Offline);
+            let sub = pres.and_then(|p| p.custom_status.clone().or_else(|| p.activity_name.clone()));
+            (
+                r.id.clone(),
+                r.avatar_url(64),
+                r.initial(),
+                Some(st),
+                sub,
+            )
+        } else {
+            (
+                dm.id.clone(),
+                None,
+                title.chars().next().unwrap_or('D').to_uppercase().to_string(),
+                None,
+                Some(format!("{} members", dm.recipients.len().max(2))),
+            )
+        };
+
+        let av_tex = av_url.as_deref().and_then(|url| {
+            images
+                .get_or_request(url, ImageKind::Avatar, rt, on_image.clone())
+                .cloned()
+        });
+
+        let row_h = 42.0;
+        let (rect, resp) =
+            ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        let hovered = resp.hovered();
+        let bg = if selected {
+            theme.bg_modifier_selected
+        } else if hovered {
+            theme.bg_modifier_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
         }
+
+        let ring_bg = if bg == Color32::TRANSPARENT {
+            theme.bg_secondary
+        } else {
+            bg
+        };
+
+        let mut child_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(vec2(8.0, 4.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        child_ui.spacing_mut().item_spacing.x = 9.0;
+        let _ = paint_avatar(
+            &mut child_ui,
+            30.0,
+            av_tex.as_ref(),
+            &peer_id,
+            &init,
+            peer_status.map(|s| (s, ring_bg)),
+            &theme,
+        );
+
+        let text_w = (child_ui.available_width() - if mentions > 0 { 28.0 } else { 4.0 }).max(40.0);
+        child_ui.allocate_ui_with_layout(
+            vec2(text_w, 32.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let name_color = if selected || unread || hovered {
+                    theme.text_header
+                } else {
+                    theme.text_muted
+                };
+                let mut rt_name = RichText::new(&title).size(13.0).color(name_color);
+                if unread || selected {
+                    rt_name = rt_name.strong();
+                }
+                ui.add(egui::Label::new(rt_name).truncate());
+                if let Some(sub) = subtitle {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(sub).size(10.5).color(theme.text_muted),
+                        )
+                        .truncate(),
+                    );
+                }
+            },
+        );
+
+        if mentions > 0 {
+            let b = Rect::from_center_size(
+                pos2(rect.max.x - 16.0, rect.center().y),
+                vec2(18.0, 16.0),
+            );
+            ui.painter()
+                .rect_filled(b, CornerRadius::same(8), theme.red);
+            ui.painter().text(
+                b.center(),
+                Align2::CENTER_CENTER,
+                mentions.to_string(),
+                FontId::proportional(10.0),
+                Color32::WHITE,
+            );
+        } else if unread && !selected {
+            ui.painter().circle_filled(
+                pos2(rect.max.x - 10.0, rect.center().y),
+                3.5,
+                theme.text_header,
+            );
+        }
+
         if resp.clicked() {
+            state.selected_guild_id = None;
+            state.selected_channel_id = Some(dm.id.clone());
             state.main_view = MainView::Chat;
-            state.selected_channel_id = Some(ch.id.clone());
             state.scroll_to_bottom = true;
             actions.push(UiAction::SelectChannel {
-                guild_id: Some(guild.id.clone()),
-                channel_id: ch.id.clone(),
+                guild_id: None,
+                channel_id: dm.id,
             });
         }
     }
@@ -1292,16 +1354,20 @@ fn render_single_channel_row(
 
 fn sidebar_nav_row(
     ui: &mut Ui,
-    label: &str,
     icon: VectorIcon,
+    label: &str,
     active: bool,
+    badge: Option<u32>,
     theme: &BuffCordTheme,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-    if active || resp.hovered() {
-        ui.painter().rect_filled(
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    if active || hovered {
+        p.rect_filled(
             rect,
-            CornerRadius::same(4),
+            CornerRadius::same(6),
             if active {
                 theme.bg_modifier_selected
             } else {
@@ -1309,2399 +1375,2863 @@ fn sidebar_nav_row(
             },
         );
     }
-    let ic = egui::Rect::from_min_size(pos2(rect.min.x + 10.0, rect.center().y - 8.0), vec2(16.0, 16.0));
-    paint_icon(
-        ui.painter(),
-        ic,
-        icon,
-        if active { theme.text_header } else { theme.text_muted },
-    );
-    ui.painter().text(
-        pos2(ic.max.x + 10.0, rect.center().y),
+    let fg = if active || hovered {
+        theme.text_header
+    } else {
+        theme.text_muted
+    };
+    let ico_r = Rect::from_min_size(pos2(rect.min.x + 10.0, rect.center().y - 9.0), vec2(18.0, 18.0));
+    paint_icon(p, ico_r, icon, fg);
+    p.text(
+        pos2(rect.min.x + 38.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(14.0),
-        if active { theme.text_header } else { theme.text_normal },
+        FontId::proportional(13.5),
+        fg,
     );
+    if let Some(n) = badge {
+        let br = Rect::from_center_size(pos2(rect.max.x - 16.0, rect.center().y), vec2(18.0, 16.0));
+        p.rect_filled(br, CornerRadius::same(8), theme.red);
+        p.text(
+            br.center(),
+            Align2::CENTER_CENTER,
+            n.to_string(),
+            FontId::proportional(10.0),
+            Color32::WHITE,
+        );
+    }
     resp
 }
 
+fn render_guild_sidebar_body(
+    ui: &mut Ui,
+    state: &mut BuffCordUiState,
+    config: &BuffCordConfig,
+    actions: &mut Vec<UiAction>,
+) {
+    let theme = state.theme.clone();
+    let Some(guild) = state.current_guild().cloned() else {
+        return;
+    };
+
+    if guild.channels.is_empty() {
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("Loading channels...")
+                    .size(12.5)
+                    .color(theme.text_muted),
+            );
+            ui.add_space(8.0);
+            if secondary_button(ui, "Refresh Channels", &theme).clicked() {
+                actions.push(UiAction::FetchGuildChannels(guild.id.clone()));
+            }
+        });
+        return;
+    }
+
+    let prefetch_enabled = config.is_plugin_enabled("prefetch_hover");
+
+    // Top-level uncategorized channels first
+    let uncategorized: Vec<&DiscordChannel> = guild
+        .channels
+        .iter()
+        .filter(|c| !c.is_category() && c.parent_id.is_none())
+        .collect();
+    for ch in uncategorized {
+        render_channel_row(ui, &guild.id, ch, state, prefetch_enabled, actions);
+    }
+
+    // Categorized channels
+    let mut categories: Vec<&DiscordChannel> = guild
+        .channels
+        .iter()
+        .filter(|c| c.is_category())
+        .collect();
+    categories.sort_by_key(|c| c.position);
+
+    for cat in categories {
+        let collapsed = state.collapsed_categories.contains(&cat.id);
+        let children: Vec<&DiscordChannel> = guild
+            .channels
+            .iter()
+            .filter(|c| c.parent_id.as_deref() == Some(cat.id.as_str()))
+            .collect();
+        if children.is_empty() {
+            continue;
+        }
+
+        ui.add_space(10.0);
+        let (cat_rect, cat_resp) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+        let cat_resp = cat_resp.on_hover_cursor(CursorIcon::PointingHand);
+        let cat_col = if cat_resp.hovered() {
+            theme.text_header
+        } else {
+            theme.text_muted
+        };
+        let chev_r = Rect::from_min_size(pos2(cat_rect.min.x + 2.0, cat_rect.center().y - 5.0), vec2(10.0, 10.0));
+        paint_icon(
+            ui.painter(),
+            chev_r,
+            if collapsed {
+                VectorIcon::ChevronRight
+            } else {
+                VectorIcon::ChevronDown
+            },
+            cat_col,
+        );
+        ui.painter().text(
+            pos2(cat_rect.min.x + 16.0, cat_rect.center().y),
+            Align2::LEFT_CENTER,
+            cat.name.to_uppercase(),
+            FontId::proportional(10.5),
+            cat_col,
+        );
+        if cat_resp.clicked() {
+            if collapsed {
+                state.collapsed_categories.remove(&cat.id);
+            } else {
+                state.collapsed_categories.insert(cat.id.clone());
+            }
+        }
+
+        if !collapsed {
+            for ch in children {
+                render_channel_row(ui, &guild.id, ch, state, prefetch_enabled, actions);
+            }
+        }
+    }
+}
+
+fn render_channel_row(
+    ui: &mut Ui,
+    guild_id: &str,
+    ch: &DiscordChannel,
+    state: &mut BuffCordUiState,
+    prefetch_enabled: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let theme = &state.theme;
+    let selected = state.selected_channel_id.as_deref() == Some(ch.id.as_str())
+        && state.main_view == MainView::Chat;
+    let unread = state.read_state.is_unread(&ch.id);
+    let mentions = state.read_state.mentions(&ch.id);
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    let p = ui.painter();
+
+    if selected || hovered {
+        p.rect_filled(
+            rect,
+            CornerRadius::same(6),
+            if selected {
+                theme.bg_modifier_selected
+            } else {
+                theme.bg_modifier_hover
+            },
+        );
+    }
+
+    if unread && !selected {
+        p.circle_filled(
+            pos2(rect.min.x + 2.0, rect.center().y),
+            2.6,
+            theme.text_header,
+        );
+    }
+
+    let icon = if ch.is_voice_like() {
+        VectorIcon::Speaker
+    } else {
+        VectorIcon::Hash
+    };
+    let icon_col = if selected {
+        theme.text_header
+    } else {
+        theme.text_muted
+    };
+    let text_col = if selected || unread || hovered {
+        theme.text_header
+    } else {
+        theme.text_muted
+    };
+
+    let ico_r = Rect::from_min_size(pos2(rect.min.x + 8.0, rect.center().y - 7.5), vec2(15.0, 15.0));
+    paint_icon(p, ico_r, icon, icon_col);
+
+    let label_x = rect.min.x + 28.0;
+    let max_label_w = (rect.max.x - label_x - if mentions > 0 { 26.0 } else { 8.0 }).max(30.0);
+    let mut galley = p.layout_no_wrap(
+        ch.name.clone(),
+        FontId::proportional(13.5),
+        text_col,
+    );
+    if galley.size().x > max_label_w {
+        let mut s = ch.name.clone();
+        while s.len() > 3 {
+            s.pop();
+            let cand = format!("{s}...");
+            let g = p.layout_no_wrap(cand, FontId::proportional(13.5), text_col);
+            if g.size().x <= max_label_w {
+                galley = g;
+                break;
+            }
+        }
+    }
+    p.galley(
+        pos2(label_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_col,
+    );
+
+    if mentions > 0 {
+        let b = Rect::from_center_size(pos2(rect.max.x - 14.0, rect.center().y), vec2(18.0, 16.0));
+        p.rect_filled(b, CornerRadius::same(8), theme.red);
+        p.text(
+            b.center(),
+            Align2::CENTER_CENTER,
+            mentions.to_string(),
+            FontId::proportional(10.0),
+            Color32::WHITE,
+        );
+    }
+
+    if hovered && prefetch_enabled && ch.is_text_like() && !state.messages.contains_key(&ch.id) {
+        actions.push(UiAction::PrefetchChannel(ch.id.clone()));
+    }
+
+    if resp.clicked() {
+        if ch.is_voice_like() {
+            actions.push(UiAction::OpenCallWindow {
+                guild_id: Some(guild_id.to_string()),
+                channel_id: ch.id.clone(),
+                label: format!("Voice: {}", ch.name),
+            });
+        } else {
+            state.selected_channel_id = Some(ch.id.clone());
+            state.main_view = MainView::Chat;
+            state.scroll_to_bottom = true;
+            actions.push(UiAction::SelectChannel {
+                guild_id: Some(guild_id.to_string()),
+                channel_id: ch.id.clone(),
+            });
+        }
+    }
+}
+
+// ============================================================================
+// 4. RIGHT MEMBER LIST SIDEBAR (236px)
+// ============================================================================
+
+fn render_member_list<F>(
+    ctx: &egui::Context,
+    state: &mut BuffCordUiState,
+    images: &mut ImageCache,
+    rt: &tokio::runtime::Handle,
+    on_image: &F,
+    actions: &mut Vec<UiAction>,
+) where
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
+{
+    let theme = state.theme.clone();
+    let Some(gid) = state.selected_guild_id.clone() else {
+        return;
+    };
+
+    egui::SidePanel::right("bc_member_list")
+        .exact_width(236.0)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(theme.bg_secondary)
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                .inner_margin(Margin::symmetric(10, 10)),
+        )
+        .show(ctx, |ui| {
+            let rows = state.member_lists.get(&gid).cloned().unwrap_or_default();
+            if rows.is_empty() {
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("MEMBERS")
+                        .strong()
+                        .size(10.5)
+                        .color(theme.text_muted),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Select a channel to sync live members.")
+                        .size(12.0)
+                        .color(theme.text_muted),
+                );
+                return;
+            }
+
+            ScrollArea::vertical()
+                .id_salt("bc_members_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for row in rows {
+                        match row {
+                            MemberListRow::Group { label, count } => {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(format!("{} — {}", label.to_uppercase(), count))
+                                        .strong()
+                                        .size(10.5)
+                                        .color(theme.text_muted),
+                                );
+                                ui.add_space(3.0);
+                            }
+                            MemberListRow::Member {
+                                user_id,
+                                nick,
+                                role_color,
+                            } => {
+                                let user = state.users.get(&user_id).cloned();
+                                let display = nick
+                                    .or_else(|| user.as_ref().map(|u| u.display_name().to_string()))
+                                    .unwrap_or_else(|| user_id.clone());
+                                let av_url = user.as_ref().and_then(|u| u.avatar_url(64));
+                                let init = user
+                                    .as_ref()
+                                    .map(|u| u.initial())
+                                    .unwrap_or_else(|| "?".to_string());
+                                let pres = state.presences.get(&user_id);
+                                let st = pres.map(|p| p.status).unwrap_or(PresenceStatus::Offline);
+                                let sub = pres.and_then(|p| {
+                                    p.custom_status
+                                        .clone()
+                                        .or_else(|| p.activity_name.clone())
+                                });
+
+                                let av_tex = av_url.as_deref().and_then(|url| {
+                                    images
+                                        .get_or_request(url, ImageKind::Avatar, rt, on_image.clone())
+                                        .cloned()
+                                });
+
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 40.0),
+                                    Sense::click(),
+                                );
+                                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                let bg = if resp.hovered() {
+                                    theme.bg_modifier_hover
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if bg != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+                                }
+                                let ring_bg = if bg == Color32::TRANSPARENT {
+                                    theme.bg_secondary
+                                } else {
+                                    bg
+                                };
+
+                                let mut child = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(rect.shrink2(vec2(6.0, 4.0)))
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                );
+                                child.spacing_mut().item_spacing.x = 9.0;
+                                let _ = paint_avatar(
+                                    &mut child,
+                                    30.0,
+                                    av_tex.as_ref(),
+                                    &user_id,
+                                    &init,
+                                    Some((st, ring_bg)),
+                                    &theme,
+                                );
+
+                                let name_col = role_color
+                                    .filter(|&c| c != 0)
+                                    .map(rgb_from_u32)
+                                    .unwrap_or_else(|| {
+                                        if st == PresenceStatus::Offline {
+                                            theme.text_muted
+                                        } else {
+                                            theme.text_normal
+                                        }
+                                    });
+                                let tw = child.available_width().max(40.0);
+                                child.allocate_ui_with_layout(
+                                    vec2(tw, 30.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&display)
+                                                    .size(13.0)
+                                                    .color(name_col),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if let Some(sub_txt) = sub {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(sub_txt)
+                                                        .size(10.5)
+                                                        .color(theme.text_muted),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    },
+                                );
+
+                                if resp.clicked() {
+                                    actions.push(UiAction::OpenUserProfile {
+                                        user_id,
+                                        guild_id: Some(gid.clone()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
+        });
+}
+
+// ============================================================================
+// 5. MAIN CENTER PANEL (CHAT / FRIENDS / QUESTS)
+// ============================================================================
+
 #[allow(clippy::too_many_arguments)]
-fn render_chat_panel<F>(
+fn render_center_panel<F>(
+    ctx: &egui::Context,
+    state: &mut BuffCordUiState,
+    config: &BuffCordConfig,
+    images: &mut ImageCache,
+    rt: &tokio::runtime::Handle,
+    on_image: &F,
+    actions: &mut Vec<UiAction>,
+) where
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
+{
+    let theme = state.theme.clone();
+    egui::CentralPanel::default()
+        .frame(Frame::new().fill(theme.bg_primary))
+        .show(ctx, |ui| match state.main_view {
+            MainView::Friends => render_friends_view(ui, state, images, rt, on_image, actions),
+            MainView::Quests => render_quests_view(ui, state, actions),
+            MainView::Chat => render_chat_view(ui, state, config, images, rt, on_image, actions),
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_chat_view<F>(
     ui: &mut Ui,
     state: &mut BuffCordUiState,
     config: &BuffCordConfig,
     images: &mut ImageCache,
     rt: &tokio::runtime::Handle,
     on_image: &F,
-    theme: &BuffCordTheme,
     actions: &mut Vec<UiAction>,
 ) where
-    F: Fn(DecodedImage) + Clone + Send + 'static,
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
 {
-    let Some(channel) = state.current_channel().cloned() else {
-        ui.centered_and_justified(|ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(120.0);
-                ui.label(
-                    RichText::new("BuffCord by Buffer")
-                        .size(20.0)
-                        .strong()
-                        .color(theme.text_header),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Select a server channel or direct message on the left to start chatting.")
-                        .size(13.5)
-                        .color(theme.text_muted),
-                );
-            });
-        });
-        return;
-    };
+    let theme = state.theme.clone();
+    let current_ch = state.current_channel().cloned();
 
-    // Channel Header Bar (44px)
-    Frame::NONE
-        .fill(theme.bg_primary)
-        .inner_margin(Margin::symmetric(14, 8))
-        .show(ui, |ui| {
-            ui.set_min_height(28.0);
+    // A) Pinned Chat Header (48px exact)
+    egui::TopBottomPanel::top("bc_chat_header")
+        .exact_height(48.0)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(theme.bg_primary)
+                .inner_margin(Margin::symmetric(16, 8)),
+        )
+        .show_inside(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                let (ic_r, _) = ui.allocate_exact_size(vec2(17.0, 17.0), Sense::hover());
-                paint_icon(
-                    ui.painter(),
-                    ic_r,
-                    if channel.guild_id.is_some() {
-                        VectorIcon::Hash
-                    } else {
-                        VectorIcon::Users
-                    },
-                    theme.text_muted,
-                );
-                ui.label(
-                    RichText::new(channel.display_name())
-                        .size(15.0)
-                        .strong()
-                        .color(theme.text_header),
-                );
-                if let Some(topic) = &channel.topic {
-                    ui.label(RichText::new("|").color(theme.border_subtle));
+                if let Some(ch) = &current_ch {
+                    let is_dm = ch.guild_id.is_none();
+                    if !is_dm {
+                        let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        paint_icon(ui.painter(), ir, VectorIcon::Hash, theme.text_muted);
+                    }
                     ui.label(
-                        RichText::new(truncate_str(topic, 55))
-                            .size(12.5)
-                            .color(theme.text_muted),
-                    )
-                    .on_hover_text(topic);
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // Search box
-                    let search_resp = ui.add_sized(
-                        vec2(150.0, 24.0),
-                        TextEdit::singleline(&mut state.search_query)
-                            .hint_text("Search")
-                            .font(FontId::proportional(12.5)),
+                        RichText::new(ch.display_name())
+                            .strong()
+                            .size(15.0)
+                            .color(theme.text_header),
                     );
-                    if search_resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(Key::Enter))
-                        && !state.search_query.trim().is_empty()
-                    {
-                        state.show_search_results = true;
-                        state.search_loading = true;
-                        actions.push(UiAction::SearchMessages {
-                            guild_id: channel.guild_id.clone(),
-                            channel_id: channel.id.clone(),
-                            query: state.search_query.trim().to_string(),
-                        });
-                    }
-
-                    if channel.guild_id.is_some()
-                        && icon_button(
-                            ui,
-                            VectorIcon::Users,
-                            26.0,
-                            state.show_member_list,
-                            "Toggle Member List",
-                            theme,
-                        )
-                        .clicked()
-                    {
-                        state.show_member_list = !state.show_member_list;
-                    }
-
-                    if icon_button(
-                        ui,
-                        VectorIcon::Pin,
-                        26.0,
-                        state.show_pins,
-                        "Pinned Messages",
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        state.show_pins = !state.show_pins;
-                        if state.show_pins {
-                            state.pins_loading = true;
-                            actions.push(UiAction::LoadPins(channel.id.clone()));
+                    if let Some(topic) = &ch.topic {
+                        if !topic.trim().is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("|").color(theme.border_subtle));
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(topic).size(12.0).color(theme.text_muted),
+                                )
+                                .truncate(),
+                            );
                         }
                     }
 
-                    if icon_button(
-                        ui,
-                        VectorIcon::VideoCall,
-                        26.0,
-                        state.call_window_open,
-                        "Voice / Video Call & Screen Share (on-demand Call Window)",
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::OpenCallWindow {
-                            guild_id: channel.guild_id.clone(),
-                            channel_id: channel.id.clone(),
-                            label: channel.display_name(),
-                        });
-                    }
-                });
-            });
-        });
+                    // Right action toolbar
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
 
-    ui.separator();
+                        // Sleek dark Search pill
+                        Frame::new()
+                            .fill(theme.bg_tertiary)
+                            .corner_radius(CornerRadius::same(6))
+                            .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    let resp = ui.add(
+                                        TextEdit::singleline(&mut state.search_query)
+                                            .frame(false)
+                                            .desired_width(136.0)
+                                            .hint_text(
+                                                RichText::new("Search")
+                                                    .size(12.0)
+                                                    .color(theme.text_muted),
+                                            ),
+                                    );
+                                    if resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(Key::Enter))
+                                        && !state.search_query.trim().is_empty()
+                                    {
+                                        state.show_search_results = true;
+                                        state.search_loading = true;
+                                        actions.push(UiAction::SearchMessages {
+                                            guild_id: state.selected_guild_id.clone(),
+                                            channel_id: ch.id.clone(),
+                                            query: state.search_query.trim().to_string(),
+                                        });
+                                    }
+                                    let (sr, _) =
+                                        ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                                    paint_icon(
+                                        ui.painter(),
+                                        sr,
+                                        VectorIcon::Search,
+                                        theme.text_muted,
+                                    );
+                                });
+                            });
 
-    // Reserve height for Composer + Typing bar at bottom
-    let extra_banner_h = if state.replying_to.is_some() || state.editing_msg.is_some() || state.pending_attachment.is_some() {
-        26.0
-    } else {
-        0.0
-    };
-    let composer_h = 68.0 + extra_banner_h;
-    let feed_h = (ui.available_height() - composer_h).max(100.0);
-
-    // Message List Feed
-    let cid = channel.id.clone();
-    let guild_roles = state
-        .current_guild()
-        .map(|g| g.roles.clone())
-        .unwrap_or_default();
-    let guild_channels = state
-        .current_guild()
-        .map(|g| g.channels.clone())
-        .unwrap_or_default();
-    let guild_member_roles = state
-        .current_guild()
-        .map(|g| g.member_roles.clone())
-        .unwrap_or_default();
-    let guild_member_nicks = state
-        .current_guild()
-        .map(|g| g.member_nicks.clone())
-        .unwrap_or_default();
-    let self_uid = state
-        .self_user
-        .as_ref()
-        .map(|u| u.id.clone())
-        .unwrap_or_default();
-    let compact = config.is_plugin_enabled("compact_mode");
-    let clear_urls = config.is_plugin_enabled("clear_urls");
-    let hide_blocked = config.is_plugin_enabled("hide_blocked");
-    let blocked: HashSet<String> = state
-        .blocked_user_ids()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-
-    ui.allocate_ui(vec2(ui.available_width(), feed_h), |ui| {
-        let mut scroll = ScrollArea::vertical()
-            .id_salt(("bc_chat_scroll", &cid))
-            .auto_shrink([false, false])
-            .stick_to_bottom(true);
-        if state.scroll_to_bottom {
-            scroll = scroll.vertical_scroll_offset(f32::MAX);
-            state.scroll_to_bottom = false;
-        }
-
-        scroll.show(ui, |ui| {
-            Frame::NONE.inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
-                let msgs = state.messages.get(&cid).cloned().unwrap_or_default();
-                let is_loading = state.loading_channels.contains(&cid);
-
-                if !msgs.is_empty() {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button(RichText::new("Load older messages").size(12.0).color(theme.text_muted))
+                        if state.selected_guild_id.is_some()
+                            && icon_button(
+                                ui,
+                                VectorIcon::Users,
+                                28.0,
+                                state.show_member_list,
+                                "Toggle Member List",
+                                &theme,
+                            )
                             .clicked()
                         {
-                            if let Some(first) = msgs.first() {
-                                actions.push(UiAction::LoadOlderMessages {
-                                    channel_id: cid.clone(),
-                                    before_id: first.id.clone(),
-                                });
+                            state.show_member_list = !state.show_member_list;
+                        }
+
+                        if icon_button(
+                            ui,
+                            VectorIcon::Pin,
+                            28.0,
+                            state.show_pins,
+                            "Pinned Messages",
+                            &theme,
+                        )
+                        .clicked()
+                        {
+                            state.show_pins = !state.show_pins;
+                            if state.show_pins {
+                                state.pins_loading = true;
+                                actions.push(UiAction::LoadPins(ch.id.clone()));
                             }
                         }
+
+                        if icon_button(
+                            ui,
+                            VectorIcon::VideoCall,
+                            28.0,
+                            state.call_window_open,
+                            "Start Voice / Video / Screen Share Call (on-demand popup)",
+                            &theme,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::OpenCallWindow {
+                                guild_id: ch.guild_id.clone(),
+                                channel_id: ch.id.clone(),
+                                label: format!("Call: {}", ch.display_name()),
+                            });
+                        }
                     });
-                    ui.add_space(6.0);
-                } else if is_loading {
-                    ui.label(
-                        RichText::new("Loading messages...")
-                            .size(13.0)
-                            .color(theme.text_muted),
-                    );
                 } else {
                     ui.label(
-                        RichText::new(format!("Welcome to #{}.", channel.display_name()))
-                            .size(15.0)
+                        RichText::new("BuffCord")
                             .strong()
+                            .size(15.0)
                             .color(theme.text_header),
                     );
                 }
-
-                let mut prev_author: Option<&str> = None;
-                let md_ctx = MarkdownContext {
-                    users: &state.users,
-                    channels: &guild_channels,
-                    roles: &guild_roles,
-                    theme,
-                    clear_urls,
-                    deleted: false,
-                };
-
-                for msg in &msgs {
-                    if hide_blocked && blocked.contains(&msg.author.id) {
-                        continue;
-                    }
-                    let grouped = !compact
-                        && prev_author == Some(msg.author.id.as_str())
-                        && msg.reply_to.is_none();
-                    prev_author = Some(msg.author.id.as_str());
-
-                    let row_bg = if msg.mentions_me {
-                        Color32::from_rgba_unmultiplied(0xF0, 0xB2, 0x32, 0x20)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-
-                    if !grouped {
-                        ui.add_space(if compact { 3.0 } else { 9.0 });
-                    }
-
-                    Frame::NONE
-                        .fill(row_bg)
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(6, if compact { 2 } else { 3 }))
-                        .show(ui, |ui| {
-                            // Reply preview row
-                            if let Some(rp) = &msg.reply_to {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(46.0);
-                                    ui.label(
-                                        RichText::new(format!("Replying to {}: {}", rp.author_name, rp.content))
-                                            .size(11.5)
-                                            .color(theme.text_muted),
-                                    );
-                                });
-                            }
-
-                            ui.horizontal_top(|ui| {
-                                // Left 44px avatar column
-                                if !grouped {
-                                    let av_tex = msg.author.avatar_url(64).and_then(|u| {
-                                        images.get_or_request(&u, ImageKind::Avatar, rt, on_image.clone())
-                                    });
-                                    let init: String = msg
-                                        .author
-                                        .display_name()
-                                        .chars()
-                                        .take(1)
-                                        .collect::<String>()
-                                        .to_uppercase();
-                                    let av_resp = paint_avatar(
-                                        ui,
-                                        38.0,
-                                        av_tex,
-                                        &msg.author.id,
-                                        &init,
-                                        None,
-                                        theme,
-                                    );
-                                    if av_resp.on_hover_text("View profile").clicked() {
-                                        actions.push(UiAction::OpenUserProfile {
-                                            user_id: msg.author.id.clone(),
-                                            guild_id: channel.guild_id.clone(),
-                                        });
-                                    }
-                                    ui.add_space(8.0);
-                                } else {
-                                    ui.add_space(46.0);
-                                }
-
-                                // Right message content column
-                                ui.vertical(|ui| {
-                                    ui.set_min_width((ui.available_width() - 8.0).max(120.0));
-                                    if !grouped {
-                                        ui.horizontal(|ui| {
-                                            let display = guild_member_nicks
-                                                .get(&msg.author.id)
-                                                .map(String::as_str)
-                                                .unwrap_or_else(|| msg.author.display_name());
-                                            let name_color = guild_member_roles
-                                                .get(&msg.author.id)
-                                                .and_then(|rids| {
-                                                    rids.iter()
-                                                        .filter_map(|rid| guild_roles.get(rid))
-                                                        .filter(|r| r.color != 0)
-                                                        .max_by_key(|r| r.position)
-                                                        .map(|r| rgb_from_u32(r.color))
-                                                })
-                                                .unwrap_or(theme.text_header);
-
-                                            let name_resp = ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(display)
-                                                        .size(theme.font_size)
-                                                        .strong()
-                                                        .color(name_color),
-                                                )
-                                                .sense(Sense::click()),
-                                            );
-                                            if name_resp.on_hover_text("Open user profile").clicked() {
-                                                actions.push(UiAction::OpenUserProfile {
-                                                    user_id: msg.author.id.clone(),
-                                                    guild_id: channel.guild_id.clone(),
-                                                });
-                                            }
-
-                                            if msg.author.bot {
-                                                Frame::NONE
-                                                    .fill(theme.accent)
-                                                    .corner_radius(CornerRadius::same(3))
-                                                    .inner_margin(Margin::symmetric(4, 1))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            RichText::new("APP")
-                                                                .size(9.5)
-                                                                .strong()
-                                                                .color(Color32::WHITE),
-                                                        );
-                                                    });
-                                            }
-
-                                            ui.label(
-                                                RichText::new(format_message_timestamp(&msg.timestamp))
-                                                    .size(11.0)
-                                                    .color(theme.text_muted),
-                                            );
-
-                                            if msg.deleted_locally {
-                                                ui.label(
-                                                    RichText::new("[deleted]")
-                                                        .size(11.0)
-                                                        .color(theme.red),
-                                                );
-                                            } else if msg.edited_timestamp.is_some() {
-                                                ui.label(
-                                                    RichText::new("(edited)")
-                                                        .size(11.0)
-                                                        .color(theme.text_muted),
-                                                );
-                                            }
-
-                                            // Inline quick actions on right side of header
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                let is_mine = msg.author.id == self_uid;
-                                                if is_mine
-                                                    && !msg.deleted_locally
-                                                    && icon_button(ui, VectorIcon::Trash, 20.0, false, "Delete", theme)
-                                                        .clicked()
-                                                {
-                                                    actions.push(UiAction::DeleteMessage {
-                                                        channel_id: cid.clone(),
-                                                        message_id: msg.id.clone(),
-                                                    });
-                                                }
-                                                if is_mine
-                                                    && !msg.deleted_locally
-                                                    && icon_button(ui, VectorIcon::Edit, 20.0, false, "Edit", theme)
-                                                        .clicked()
-                                                {
-                                                    state.editing_msg =
-                                                        Some((msg.id.clone(), msg.content.clone()));
-                                                    state.composer_text = msg.content.clone();
-                                                    state.replying_to = None;
-                                                }
-                                                if icon_button(ui, VectorIcon::Reply, 20.0, false, "Reply", theme)
-                                                    .clicked()
-                                                {
-                                                    state.replying_to = Some((
-                                                        msg.id.clone(),
-                                                        msg.author.display_name().to_string(),
-                                                    ));
-                                                    state.reply_ping =
-                                                        !config.is_plugin_enabled("no_reply_mention");
-                                                    state.editing_msg = None;
-                                                }
-                                            });
-                                        });
-                                    }
-
-                                    // Message body markdown
-                                    let row_md_ctx = MarkdownContext {
-                                        deleted: msg.deleted_locally,
-                                        ..md_ctx
-                                    };
-                                    if let Some(click) = render_markdown(
-                                        ui,
-                                        &msg.content,
-                                        &row_md_ctx,
-                                        images,
-                                        rt,
-                                        on_image,
-                                    ) {
-                                        match click {
-                                            MarkdownClick::OpenUrl(u) => {
-                                                actions.push(UiAction::OpenUrl(u));
-                                            }
-                                            MarkdownClick::OpenUserProfile(uid) => {
-                                                actions.push(UiAction::OpenUserProfile {
-                                                    user_id: uid,
-                                                    guild_id: channel.guild_id.clone(),
-                                                });
-                                            }
-                                            MarkdownClick::JumpChannel(target_cid) => {
-                                                state.selected_channel_id = Some(target_cid.clone());
-                                                state.scroll_to_bottom = true;
-                                                actions.push(UiAction::SelectChannel {
-                                                    guild_id: channel.guild_id.clone(),
-                                                    channel_id: target_cid,
-                                                });
-                                            }
-                                        }
-                                    }
-
-                                    // Attachments
-                                    for att in &msg.attachments {
-                                        if att.is_image() {
-                                            let src = if !att.proxy_url.is_empty() {
-                                                att.proxy_url.as_str()
-                                            } else {
-                                                att.url.as_str()
-                                            };
-                                            if let Some(tex) = images.get_or_request(
-                                                src,
-                                                ImageKind::Attachment,
-                                                rt,
-                                                on_image.clone(),
-                                            ) {
-                                                let sz = tex.size_vec2();
-                                                let scale = (320.0 / sz.x.max(1.0))
-                                                    .min(220.0 / sz.y.max(1.0))
-                                                    .min(1.0);
-                                                let resp = ui.add(
-                                                    egui::Image::new((tex.id(), sz * scale))
-                                                        .corner_radius(CornerRadius::same(6))
-                                                        .sense(Sense::click()),
-                                                );
-                                                if resp.on_hover_text("Open image in browser").clicked() {
-                                                    actions.push(UiAction::OpenUrl(att.url.clone()));
-                                                }
-                                            } else {
-                                                ui.label(
-                                                    RichText::new(format!("[Image: {}]", att.filename))
-                                                        .size(12.0)
-                                                        .color(theme.text_muted),
-                                                );
-                                            }
-                                        } else {
-                                            let kb = (att.size / 1024).max(1);
-                                            if ui
-                                                .link(format!("Attachment: {} ({kb} KB)", att.filename))
-                                                .clicked()
-                                            {
-                                                actions.push(UiAction::OpenUrl(att.url.clone()));
-                                            }
-                                        }
-                                    }
-
-                                    // Embeds
-                                    for emb in &msg.embeds {
-                                        let bar_col = emb
-                                            .color
-                                            .map(rgb_from_u32)
-                                            .unwrap_or(theme.accent);
-                                        Frame::NONE
-                                            .fill(theme.bg_secondary)
-                                            .corner_radius(CornerRadius::same(5))
-                                            .stroke(Stroke::new(1.0_f32, theme.border_subtle))
-                                            .inner_margin(Margin::symmetric(10, 8))
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    let (bar, _) = ui.allocate_exact_size(
-                                                        vec2(3.0, 24.0),
-                                                        Sense::hover(),
-                                                    );
-                                                    ui.painter().rect_filled(
-                                                        bar,
-                                                        CornerRadius::same(2),
-                                                        bar_col,
-                                                    );
-                                                    ui.vertical(|ui| {
-                                                        if let Some(a) = &emb.author_name {
-                                                            ui.label(
-                                                                RichText::new(a)
-                                                                    .size(11.5)
-                                                                    .strong()
-                                                                    .color(theme.text_header),
-                                                            );
-                                                        }
-                                                        if let Some(t) = &emb.title {
-                                                            let lbl = ui.add(
-                                                                egui::Label::new(
-                                                                    RichText::new(t)
-                                                                        .size(13.5)
-                                                                        .strong()
-                                                                        .color(if emb.url.is_some() {
-                                                                            theme.text_link
-                                                                        } else {
-                                                                            theme.text_header
-                                                                        }),
-                                                                )
-                                                                .sense(Sense::click()),
-                                                            );
-                                                            if lbl.clicked() {
-                                                                if let Some(u) = &emb.url {
-                                                                    actions.push(UiAction::OpenUrl(u.clone()));
-                                                                }
-                                                            }
-                                                        }
-                                                        if let Some(desc) = &emb.description {
-                                                            ui.label(
-                                                                RichText::new(desc)
-                                                                    .size(12.5)
-                                                                    .color(theme.text_normal),
-                                                            );
-                                                        }
-                                                        for fld in &emb.fields {
-                                                            ui.add_space(2.0);
-                                                            ui.label(
-                                                                RichText::new(&fld.name)
-                                                                    .size(12.0)
-                                                                    .strong()
-                                                                    .color(theme.text_header),
-                                                            );
-                                                            ui.label(
-                                                                RichText::new(&fld.value)
-                                                                    .size(12.0)
-                                                                    .color(theme.text_normal),
-                                                            );
-                                                        }
-                                                        if let Some(ft) = &emb.footer_text {
-                                                            ui.add_space(2.0);
-                                                            ui.label(
-                                                                RichText::new(ft)
-                                                                    .size(11.0)
-                                                                    .color(theme.text_muted),
-                                                            );
-                                                        }
-                                                    });
-                                                });
-                                            });
-                                    }
-
-                                    // Reactions
-                                    if !msg.reactions.is_empty() {
-                                        ui.add_space(2.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            for react in &msg.reactions {
-                                                let fill = if react.me {
-                                                    theme.mention_bg
-                                                } else {
-                                                    theme.bg_secondary
-                                                };
-                                                let stroke = if react.me {
-                                                    Stroke::new(1.0_f32, theme.accent)
-                                                } else {
-                                                    Stroke::new(1.0_f32, theme.border_subtle)
-                                                };
-                                                let r = Frame::NONE
-                                                    .fill(fill)
-                                                    .stroke(stroke)
-                                                    .corner_radius(CornerRadius::same(6))
-                                                    .inner_margin(Margin::symmetric(7, 2))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            RichText::new(format!(
-                                                                "{} {}",
-                                                                react.emoji_name, react.count
-                                                            ))
-                                                            .size(12.0)
-                                                            .color(theme.text_header),
-                                                        );
-                                                    })
-                                                    .response
-                                                    .interact(Sense::click());
-                                                if r.clicked() {
-                                                    actions.push(UiAction::ToggleReaction {
-                                                        channel_id: cid.clone(),
-                                                        message_id: msg.id.clone(),
-                                                        emoji_key: react.api_key(),
-                                                        add: !react.me,
-                                                    });
-                                                }
-                                            }
-                                        });
-                                    }
-                                });
-                            });
-                        });
-                }
             });
         });
-    });
 
-    // Bottom Composer Area
-    Frame::NONE
-        .fill(theme.bg_primary)
-        .inner_margin(Margin::symmetric(14, 4))
-        .show(ui, |ui| {
-            // Typing indicator
-            if let Some(typers) = state.typing_users.get(&cid) {
-                if !typers.is_empty() {
-                    let names: Vec<&str> = typers.iter().map(|(_, n, _)| n.as_str()).take(3).collect();
-                    let verb = if names.len() == 1 { "is" } else { "are" };
-                    ui.label(
-                        RichText::new(format!("{} {verb} typing...", names.join(", ")))
-                            .size(11.5)
-                            .color(theme.text_muted),
-                    );
-                }
+    // B) Pinned Composer Dock at bottom (only when a channel is selected)
+    if let Some(ch) = current_ch.clone() {
+        egui::TopBottomPanel::bottom("bc_chat_composer")
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(theme.bg_primary)
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: 4,
+                        bottom: 14,
+                    }),
+            )
+            .show_inside(ui, |ui| {
+                render_composer_dock(ui, state, &ch, actions);
+            });
+    }
+
+    // C) Main Scrollable Message Feed
+    egui::CentralPanel::default()
+        .frame(Frame::new().fill(theme.bg_primary))
+        .show_inside(ui, |ui| {
+            hairline_h(ui, theme.border_subtle);
+
+            // Active Call banner (if call popup is open)
+            if state.call_window_open {
+                Frame::new()
+                    .fill(Color32::from_rgb(0x16, 0x2B, 0x1E))
+                    .inner_margin(Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            let secs = state
+                                .call_started_at
+                                .map(|t| t.elapsed().as_secs())
+                                .unwrap_or(0);
+                            pill_badge(ui, "LIVE CALL", theme.green, Color32::WHITE);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} — {:02}:{:02}",
+                                    state.call_label,
+                                    secs / 60,
+                                    secs % 60
+                                ))
+                                .strong()
+                                .size(12.5)
+                                .color(Color32::from_rgb(0xA6, 0xF4, 0xC5)),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if danger_button(ui, "Disconnect & Free RAM", &theme).clicked() {
+                                    actions.push(UiAction::CloseCallWindow);
+                                }
+                            });
+                        });
+                    });
             }
 
-            // Reply / Edit / Attachment bar
-            if let Some((_, author_name)) = state.replying_to.clone() {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Replying to {author_name}"))
-                            .size(12.0)
-                            .color(theme.text_muted),
-                    );
-                    let ping_label = if state.reply_ping { "@ON" } else { "@OFF" };
-                    if ui
-                        .button(
-                            RichText::new(ping_label)
-                                .size(11.0)
-                                .color(if state.reply_ping { theme.accent } else { theme.text_muted }),
-                        )
-                        .clicked()
-                    {
-                        state.reply_ping = !state.reply_ping;
-                    }
-                    if ui.button(RichText::new("Cancel").size(11.0)).clicked() {
-                        state.replying_to = None;
-                    }
-                });
-            } else if state.editing_msg.is_some() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Editing message").size(12.0).color(theme.accent));
-                    if ui.button(RichText::new("Cancel").size(11.0)).clicked() {
-                        state.editing_msg = None;
-                        state.composer_text.clear();
-                    }
-                });
-            }
-            if let Some(att_path) = state.pending_attachment.clone() {
-                ui.horizontal(|ui| {
-                    let fname = att_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("file");
-                    ui.label(
-                        RichText::new(format!("Attached: {fname}"))
-                            .size(12.0)
-                            .color(theme.green),
-                    );
-                    if ui.button(RichText::new("Remove").size(11.0)).clicked() {
-                        state.pending_attachment = None;
-                    }
-                });
+            let Some(ch) = current_ch else {
+                render_empty_chat_welcome(ui, state, actions);
+                return;
+            };
+
+            let cid = ch.id.clone();
+            let msgs = state.messages.get(&cid).cloned().unwrap_or_default();
+            let is_loading = state.loading_channels.contains(&cid);
+            let hide_blocked = config.is_plugin_enabled("hide_blocked");
+            let blocked: HashSet<String> = if hide_blocked {
+                state
+                    .blocked_user_ids()
+                    .into_iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            let self_uid = state
+                .self_user
+                .as_ref()
+                .map(|u| u.id.clone())
+                .unwrap_or_default();
+
+            let mut scroll = ScrollArea::vertical()
+                .id_salt(("bc_msg_scroll", &cid))
+                .auto_shrink([false, false])
+                .stick_to_bottom(true);
+            if state.scroll_to_bottom {
+                scroll = scroll.vertical_scroll_offset(f32::MAX);
+                state.scroll_to_bottom = false;
             }
 
-            // Rounded Discord Message Composer Pill
-            Frame::NONE
-                .fill(theme.bg_composer)
-                .corner_radius(CornerRadius::same(theme.corner_radius as u8))
-                .inner_margin(Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if icon_button(
-                            ui,
-                            VectorIcon::Paperclip,
-                            28.0,
-                            state.pending_attachment.is_some(),
-                            "Attach a file or image",
-                            theme,
-                        )
-                        .clicked()
-                        {
-                            actions.push(UiAction::PickAttachmentFile);
-                        }
+            scroll.show(ui, |ui| {
+                ui.add_space(16.0);
 
-                        let hint = format!("Message #{}", channel.display_name());
-                        let enter_send = ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
-                        let edit_w = (ui.available_width() - 62.0).max(120.0);
-                        let resp = ui.add_sized(
-                            vec2(edit_w, 28.0),
-                            TextEdit::multiline(&mut state.composer_text)
-                                .desired_rows(1)
-                                .frame(false)
-                                .hint_text(hint)
-                                .font(FontId::proportional(theme.font_size)),
-                        );
-
-                        if resp.changed() && !config.is_plugin_enabled("silent_typing") {
-                            let should_type = state
-                                .last_typing_sent
-                                .is_none_or(|t| t.elapsed() > Duration::from_secs(7));
-                            if should_type && !state.composer_text.is_empty() {
-                                state.last_typing_sent = Some(Instant::now());
-                                actions.push(UiAction::TriggerTyping(cid.clone()));
-                            }
-                        }
-
-                        let send_clicked = ui
-                            .add_sized(
-                                vec2(52.0, 28.0),
-                                egui::Button::new(
-                                    RichText::new("Send").size(12.5).strong().color(Color32::WHITE),
-                                )
-                                .fill(theme.accent)
-                                .corner_radius(CornerRadius::same(5)),
-                            )
-                            .clicked();
-
-                        if (resp.has_focus() && enter_send) || send_clicked {
-                            let clean = state.composer_text.trim().to_string();
-                            if !clean.is_empty() || state.pending_attachment.is_some() {
-                                if let Some((edit_id, _)) = state.editing_msg.take() {
-                                    actions.push(UiAction::EditMessage {
+                // Channel intro hero + load older button
+                Frame::new()
+                    .inner_margin(Margin::symmetric(18, 4))
+                    .show(ui, |ui| {
+                        if !msgs.is_empty() {
+                            if let Some(first) = msgs.first() {
+                                if secondary_button(ui, "Load older messages", &theme).clicked() {
+                                    actions.push(UiAction::LoadOlderMessages {
                                         channel_id: cid.clone(),
-                                        message_id: edit_id,
-                                        content: clean,
-                                    });
-                                } else {
-                                    let reply_id = state.replying_to.take().map(|(id, _)| id);
-                                    let att = state.pending_attachment.take();
-                                    actions.push(UiAction::SendMessage {
-                                        channel_id: cid.clone(),
-                                        content: clean,
-                                        reply_to: reply_id,
-                                        ping_reply: state.reply_ping,
-                                        attachment: att,
+                                        before_id: first.id.clone(),
                                     });
                                 }
-                                state.composer_text.clear();
-                                state.scroll_to_bottom = true;
+                                ui.add_space(10.0);
+                            }
+                        } else if is_loading {
+                            ui.label(
+                                RichText::new("Loading messages...")
+                                    .size(13.0)
+                                    .color(theme.text_muted),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!("Welcome to {}!", ch.display_name()))
+                                    .strong()
+                                    .size(22.0)
+                                    .color(theme.text_header),
+                            );
+                            ui.label(
+                                RichText::new("This is the start of the conversation.")
+                                    .size(13.0)
+                                    .color(theme.text_muted),
+                            );
+                        }
+                    });
+
+                let mut prev_author_id: Option<String> = None;
+                let mut prev_ts_prefix: Option<String> = None;
+
+                for msg in &msgs {
+                    if blocked.contains(&msg.author.id) {
+                        continue;
+                    }
+
+                    // Group consecutive messages from the same author on the same minute window
+                    let ts_prefix: String = msg.timestamp.chars().take(16).collect();
+                    let is_grouped = msg.reply_to.is_none()
+                        && prev_author_id.as_deref() == Some(msg.author.id.as_str())
+                        && prev_ts_prefix.as_deref() == Some(ts_prefix.as_str());
+
+                    render_message_row(
+                        ui,
+                        msg,
+                        is_grouped,
+                        &self_uid,
+                        state,
+                        config,
+                        images,
+                        rt,
+                        on_image,
+                        actions,
+                    );
+
+                    prev_author_id = Some(msg.author.id.clone());
+                    prev_ts_prefix = Some(ts_prefix);
+                }
+
+                ui.add_space(12.0);
+            });
+        });
+}
+
+fn render_empty_chat_welcome(
+    ui: &mut Ui,
+    state: &mut BuffCordUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let theme = state.theme.clone();
+    ui.centered_and_justified(|ui| {
+        Frame::new()
+            .fill(theme.bg_secondary)
+            .corner_radius(CornerRadius::same(12))
+            .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+            .inner_margin(Margin::same(28))
+            .show(ui, |ui| {
+                ui.set_max_width(380.0);
+                ui.vertical_centered(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(ir, CornerRadius::same(14), theme.accent);
+                    paint_icon(
+                        ui.painter(),
+                        ir.shrink(11.0),
+                        VectorIcon::Lightning,
+                        Color32::WHITE,
+                    );
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("Welcome to BuffCord")
+                            .strong()
+                            .size(19.0)
+                            .color(theme.text_header),
+                    );
+                    ui.add_space(4.0);
+                    let sub = if state.gateway_status == "Connected" {
+                        "Pick a server on the left or open a Direct Message to start chatting."
+                    } else {
+                        "Syncing your Discord servers, Direct Messages, and friends..."
+                    };
+                    ui.label(RichText::new(sub).size(13.0).color(theme.text_muted));
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "Open Friends", &theme).clicked() {
+                            state.main_view = MainView::Friends;
+                        }
+                        if secondary_button(ui, "BuffCord Settings", &theme).clicked() {
+                            state.show_settings = true;
+                        }
+                        if secondary_button(ui, "Quests", &theme).clicked() {
+                            state.main_view = MainView::Quests;
+                            if state.quests.is_empty() && !state.quests_loading {
+                                state.quests_loading = true;
+                                actions.push(UiAction::LoadQuests);
                             }
                         }
                     });
                 });
-        });
+            });
+    });
 }
 
-fn render_member_list<F>(
+#[allow(clippy::too_many_arguments)]
+fn render_message_row<F>(
     ui: &mut Ui,
+    msg: &DiscordMessage,
+    grouped: bool,
+    self_uid: &str,
     state: &mut BuffCordUiState,
+    config: &BuffCordConfig,
     images: &mut ImageCache,
     rt: &tokio::runtime::Handle,
     on_image: &F,
-    theme: &BuffCordTheme,
     actions: &mut Vec<UiAction>,
 ) where
-    F: Fn(DecodedImage) + Clone + Send + 'static,
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
 {
-    let Some(gid) = state.selected_guild_id.clone() else {
-        return;
-    };
-    let guild = state.guilds.iter().find(|g| g.id == gid).cloned();
+    let theme = state.theme.clone();
+    let is_mine = msg.author.id == self_uid;
 
-    ScrollArea::vertical()
-        .id_salt(("bc_members", &gid))
+    let top_pad = if grouped { 2 } else { 10 };
+    let row_resp = Frame::new()
+        .fill(if msg.mentions_me {
+            Color32::from_rgb(0x2B, 0x26, 0x20)
+        } else {
+            Color32::TRANSPARENT
+        })
+        .inner_margin(Margin {
+            left: 16,
+            right: 18,
+            top: top_pad,
+            bottom: 3,
+        })
         .show(ui, |ui| {
-            if let Some(rows) = state.member_lists.get(&gid).cloned() {
-                for row in rows {
-                    match row {
-                        MemberListRow::Group { label, count } => {
-                            let resolved_label = guild
-                                .as_ref()
-                                .and_then(|g| g.roles.get(&label))
-                                .map(|r| r.name.to_uppercase())
-                                .unwrap_or(label);
-                            ui.add_space(10.0);
+            ui.set_width(ui.available_width());
+
+            // Optional reply preview line above message
+            if let Some(rep) = &msg.reply_to {
+                ui.horizontal(|ui| {
+                    ui.add_space(18.0);
+                    let (lr, _) = ui.allocate_exact_size(vec2(24.0, 12.0), Sense::hover());
+                    let p = ui.painter();
+                    let col = theme.border_subtle;
+                    p.line_segment(
+                        [pos2(lr.min.x + 2.0, lr.max.y), pos2(lr.min.x + 2.0, lr.center().y)],
+                        Stroke::new(1.5_f32, col),
+                    );
+                    p.line_segment(
+                        [pos2(lr.min.x + 2.0, lr.center().y), pos2(lr.max.x, lr.center().y)],
+                        Stroke::new(1.5_f32, col),
+                    );
+                    ui.label(
+                        RichText::new(format!("@{}", rep.author_name))
+                            .strong()
+                            .size(11.5)
+                            .color(theme.text_header),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&rep.content)
+                                .size(11.5)
+                                .color(theme.text_muted),
+                        )
+                        .truncate(),
+                    );
+                });
+                ui.add_space(2.0);
+            }
+
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+
+                // Left gutter (38px avatar or blank gutter for grouped follow-up)
+                if !grouped {
+                    let av_tex = msg.author.avatar_url(64).and_then(|url| {
+                        images
+                            .get_or_request(&url, ImageKind::Avatar, rt, on_image.clone())
+                            .cloned()
+                    });
+                    if paint_avatar(
+                        ui,
+                        38.0,
+                        av_tex.as_ref(),
+                        &msg.author.id,
+                        &msg.author.initial(),
+                        None,
+                        &theme,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::OpenUserProfile {
+                            user_id: msg.author.id.clone(),
+                            guild_id: state.selected_guild_id.clone(),
+                        });
+                    }
+                } else {
+                    ui.allocate_exact_size(vec2(38.0, 18.0), Sense::hover());
+                }
+
+                // Right message body (STRICTLY vertical!)
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+
+                    if !grouped {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let name_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(msg.author.display_name())
+                                            .strong()
+                                            .size(14.0)
+                                            .color(theme.text_header),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if name_resp.clicked() {
+                                actions.push(UiAction::OpenUserProfile {
+                                    user_id: msg.author.id.clone(),
+                                    guild_id: state.selected_guild_id.clone(),
+                                });
+                            }
+
+                            if msg.author.bot {
+                                pill_badge(ui, "APP", theme.accent, Color32::WHITE);
+                            }
+
                             ui.label(
-                                RichText::new(format!("{resolved_label} - {count}"))
+                                RichText::new(format_message_timestamp(&msg.timestamp))
                                     .size(11.0)
-                                    .strong()
                                     .color(theme.text_muted),
                             );
-                            ui.add_space(3.0);
-                        }
-                        MemberListRow::Member {
-                            user_id,
-                            nick,
-                            role_color,
-                        } => {
-                            let u = state.users.get(&user_id).cloned();
-                            let dname = nick
-                                .or_else(|| guild.as_ref().and_then(|g| g.member_nicks.get(&user_id).cloned()))
-                                .or_else(|| u.as_ref().map(|x| x.display_name().to_string()))
-                                .unwrap_or_else(|| format!("User {}", &user_id[..user_id.len().min(6)]));
-                            let av_url = u.as_ref().and_then(|x| x.avatar_url(64));
-                            let color = role_color
-                                .or_else(|| guild.as_ref().and_then(|g| g.member_color(&user_id)))
-                                .map(rgb_from_u32)
-                                .unwrap_or(theme.text_normal);
-                            let pres = state.presences.get(&user_id).cloned().unwrap_or_default();
 
-                            let (rect, resp) =
-                                ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
-                            if resp.hovered() {
-                                ui.painter()
-                                    .rect_filled(rect, CornerRadius::same(4), theme.bg_modifier_hover);
-                            }
-                            let mut child = ui.new_child(
-                                egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 3.0))),
-                            );
-                            child.horizontal_centered(|ui| {
-                                let tex = av_url.as_deref().and_then(|url| {
-                                    images.get_or_request(url, ImageKind::Avatar, rt, on_image.clone())
-                                });
-                                let init: String = dname.chars().take(1).collect::<String>().to_uppercase();
-                                let _ = paint_avatar(
+                            if msg.deleted_locally {
+                                pill_badge(
                                     ui,
-                                    30.0,
-                                    tex,
-                                    &user_id,
-                                    &init,
-                                    Some((pres.status, theme.bg_secondary)),
-                                    theme,
+                                    "DELETED",
+                                    Color32::from_rgb(0x3B, 0x1A, 0x1D),
+                                    theme.red,
                                 );
-                                ui.add_space(6.0);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    ui.label(
-                                        RichText::new(truncate_str(&dname, 19))
-                                            .size(13.0)
-                                            .color(color),
-                                    );
-                                    if let Some(cs) = pres.custom_status.or(pres.activity_name) {
+                            } else if msg.edited_timestamp.is_some() {
+                                ui.label(
+                                    RichText::new("(edited)")
+                                        .size(10.5)
+                                        .color(theme.text_muted),
+                                );
+                            }
+                        });
+                    }
+
+                    // Markdown text body
+                    if !msg.content.is_empty() {
+                        let empty_channels: &[DiscordChannel] = &[];
+                        let empty_roles: HashMap<String, DiscordRole> = HashMap::new();
+                        let md_ctx = MarkdownContext {
+                            users: &state.users,
+                            channels: state
+                                .current_guild()
+                                .map(|g| g.channels.as_slice())
+                                .unwrap_or(empty_channels),
+                            roles: state
+                                .current_guild()
+                                .map(|g| &g.roles)
+                                .unwrap_or(&empty_roles),
+                            theme: &theme,
+                            clear_urls: config.is_plugin_enabled("clear_urls"),
+                            deleted: msg.deleted_locally,
+                        };
+                        if let Some(clk) =
+                            render_markdown(ui, &msg.content, &md_ctx, images, rt, on_image)
+                        {
+                            match clk {
+                                MarkdownClick::OpenUrl(u) => actions.push(UiAction::OpenUrl(u)),
+                                MarkdownClick::OpenUserProfile(uid) => {
+                                    actions.push(UiAction::OpenUserProfile {
+                                        user_id: uid,
+                                        guild_id: state.selected_guild_id.clone(),
+                                    });
+                                }
+                                MarkdownClick::JumpChannel(cid) => {
+                                    state.selected_channel_id = Some(cid.clone());
+                                    state.scroll_to_bottom = true;
+                                    actions.push(UiAction::SelectChannel {
+                                        guild_id: state.selected_guild_id.clone(),
+                                        channel_id: cid,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    // Attachments (images rendered crisp inline, files as sleek download cards)
+                    for att in &msg.attachments {
+                        if att.is_image() {
+                            if let Some(tex) = images
+                                .get_or_request(
+                                    &att.url,
+                                    ImageKind::Attachment,
+                                    rt,
+                                    on_image.clone(),
+                                )
+                                .cloned()
+                            {
+                                let sz = tex.size_vec2();
+                                let max_w = (ui.available_width() - 24.0).clamp(160.0, 420.0);
+                                let scale = (max_w / sz.x.max(1.0)).min(280.0 / sz.y.max(1.0)).min(1.0);
+                                let disp = sz * scale;
+                                let (ir, iresp) = ui.allocate_exact_size(disp, Sense::click());
+                                ui.painter().image(
+                                    tex.id(),
+                                    ir,
+                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                                if iresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    actions.push(UiAction::OpenUrl(att.url.clone()));
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(format!("Loading image: {}", att.filename))
+                                        .size(11.5)
+                                        .color(theme.text_muted),
+                                );
+                            }
+                        } else {
+                            Frame::new()
+                                .fill(theme.bg_secondary)
+                                .corner_radius(CornerRadius::same(8))
+                                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.horizontal_centered(|ui| {
+                                        let (ir, _) = ui.allocate_exact_size(
+                                            vec2(16.0, 16.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_icon(
+                                            ui.painter(),
+                                            ir,
+                                            VectorIcon::Paperclip,
+                                            theme.text_link,
+                                        );
+                                        if ui
+                                            .link(
+                                                RichText::new(&att.filename)
+                                                    .strong()
+                                                    .size(12.5)
+                                                    .color(theme.text_link),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::OpenUrl(att.url.clone()));
+                                        }
                                         ui.label(
-                                            RichText::new(truncate_str(&cs, 22))
+                                            RichText::new(format!("({} KB)", att.size / 1024))
+                                                .size(11.0)
+                                                .color(theme.text_muted),
+                                        );
+                                    });
+                                });
+                        }
+                    }
+
+                    // Embeds (authentic Discord colored left accent stripe)
+                    for emb in &msg.embeds {
+                        let accent = emb.color.map(rgb_from_u32).unwrap_or(theme.accent);
+                        let emb_resp = Frame::new()
+                            .fill(theme.bg_secondary)
+                            .corner_radius(CornerRadius::same(6))
+                            .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                            .inner_margin(Margin {
+                                left: 14,
+                                right: 12,
+                                top: 10,
+                                bottom: 10,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_max_width(440.0);
+                                ui.vertical(|ui| {
+                                    if let Some(a) = &emb.author_name {
+                                        ui.label(
+                                            RichText::new(a)
+                                                .strong()
+                                                .size(11.5)
+                                                .color(theme.text_muted),
+                                        );
+                                    }
+                                    if let Some(t) = &emb.title {
+                                        let resp = ui.label(
+                                            RichText::new(t).strong().size(13.5).color(
+                                                if emb.url.is_some() {
+                                                    theme.text_link
+                                                } else {
+                                                    theme.text_header
+                                                },
+                                            ),
+                                        );
+                                        if let Some(u) = &emb.url {
+                                            if resp
+                                                .interact(Sense::click())
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                actions.push(UiAction::OpenUrl(u.clone()));
+                                            }
+                                        }
+                                    }
+                                    if let Some(d) = &emb.description {
+                                        ui.label(
+                                            RichText::new(d)
+                                                .size(12.5)
+                                                .color(theme.text_normal),
+                                        );
+                                    }
+                                    for f in &emb.fields {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(&f.name)
+                                                .strong()
+                                                .size(11.5)
+                                                .color(theme.text_header),
+                                        );
+                                        ui.label(
+                                            RichText::new(&f.value)
+                                                .size(12.0)
+                                                .color(theme.text_normal),
+                                        );
+                                    }
+                                    if let Some(ft) = &emb.footer_text {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(ft)
                                                 .size(10.5)
                                                 .color(theme.text_muted),
                                         );
                                     }
                                 });
                             });
-
-                            if resp.clicked() {
-                                actions.push(UiAction::OpenUserProfile {
-                                    user_id,
-                                    guild_id: Some(gid.clone()),
-                                });
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Fallback: display known active authors from current channel until OP 14 SYNC arrives
-                ui.label(
-                    RichText::new("MEMBERS")
-                        .size(11.0)
-                        .strong()
-                        .color(theme.text_muted),
-                );
-                ui.add_space(6.0);
-                let mut seen = HashSet::new();
-                let mut active_users = Vec::new();
-                if let Some(cid) = &state.selected_channel_id {
-                    if let Some(msgs) = state.messages.get(cid) {
-                        for m in msgs.iter().rev() {
-                            if seen.insert(m.author.id.clone()) {
-                                active_users.push(m.author.clone());
-                            }
-                            if active_users.len() >= 30 {
-                                break;
-                            }
-                        }
-                    }
-                }
-                for u in active_users {
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
-                    if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(4), theme.bg_modifier_hover);
-                    }
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 3.0))));
-                    child.horizontal_centered(|ui| {
-                        let tex = u.avatar_url(64).and_then(|url| {
-                            images.get_or_request(&url, ImageKind::Avatar, rt, on_image.clone())
-                        });
-                        let init: String = u.display_name().chars().take(1).collect::<String>().to_uppercase();
-                        let _ = paint_avatar(ui, 28.0, tex, &u.id, &init, None, theme);
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(truncate_str(u.display_name(), 19))
-                                .size(13.0)
-                                .color(theme.text_normal),
+                        let stripe = Rect::from_min_size(
+                            emb_resp.response.rect.min,
+                            vec2(4.0, emb_resp.response.rect.height()),
                         );
-                    });
-                    if resp.clicked() {
-                        actions.push(UiAction::OpenUserProfile {
-                            user_id: u.id,
-                            guild_id: Some(gid.clone()),
-                        });
+                        ui.painter().rect_filled(
+                            stripe,
+                            CornerRadius {
+                                nw: 6,
+                                sw: 6,
+                                ne: 0,
+                                se: 0,
+                            },
+                            accent,
+                        );
                     }
-                }
-            }
-        });
-}
 
-/// Native Pure-Rust Discord Profile Card Popout — NEVER blank!
-fn render_profile_card<F>(
-    ctx: &egui::Context,
-    state: &mut BuffCordUiState,
-    images: &mut ImageCache,
-    rt: &tokio::runtime::Handle,
-    on_image: &F,
-    theme: &BuffCordTheme,
-    actions: &mut Vec<UiAction>,
-) where
-    F: Fn(DecodedImage) + Clone + Send + 'static,
-{
-    let Some(profile) = state.active_profile.clone() else {
-        return;
-    };
-    let mut keep_open = true;
-
-    egui::Window::new("User Profile")
-        .id(egui::Id::new("bc_profile_card"))
-        .title_bar(false)
-        .resizable(false)
-        .collapsible(false)
-        .fixed_size(vec2(340.0, 460.0))
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .frame(
-            Frame::NONE
-                .fill(theme.bg_floating)
-                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
-                .corner_radius(CornerRadius::same(10)),
-        )
-        .show(ctx, |ui| {
-            // Banner (96px tall)
-            let banner_col = profile
-                .accent_color
-                .map(rgb_from_u32)
-                .unwrap_or_else(|| fallback_avatar_color(&profile.user.id));
-            let (banner_rect, _) = ui.allocate_exact_size(vec2(340.0, 96.0), Sense::hover());
-            let banner_url = profile
-                .banner
-                .as_deref()
-                .map(|h| format!("https://cdn.discordapp.com/banners/{}/{h}.png?size=480", profile.user.id))
-                .or_else(|| profile.user.banner_url());
-
-            if let Some(tex) = banner_url.as_deref().and_then(|u| {
-                images.get_or_request(u, ImageKind::Banner, rt, on_image.clone())
-            }) {
-                ui.painter().image(
-                    tex.id(),
-                    banner_rect,
-                    egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                ui.painter().rect_filled(
-                    banner_rect,
-                    CornerRadius {
-                        nw: 10,
-                        ne: 10,
-                        sw: 0,
-                        se: 0,
-                    },
-                    banner_col,
-                );
-            }
-
-            // Close button top-right of banner
-            let close_rect = egui::Rect::from_min_size(
-                pos2(banner_rect.max.x - 32.0, banner_rect.min.y + 8.0),
-                vec2(24.0, 24.0),
-            );
-            let close_resp = ui.interact(close_rect, egui::Id::new("bc_prof_close"), Sense::click());
-            ui.painter()
-                .circle_filled(close_rect.center(), 12.0, Color32::from_black_alpha(150));
-            paint_icon(ui.painter(), close_rect.shrink(6.0), VectorIcon::Close, Color32::WHITE);
-            if close_resp.clicked() {
-                keep_open = false;
-            }
-
-            // Overlapping large circular avatar
-            let av_center = pos2(banner_rect.min.x + 52.0, banner_rect.max.y - 2.0);
-            ui.painter().circle_filled(av_center, 39.0, theme.bg_floating);
-            let av_rect = egui::Rect::from_center_size(av_center, vec2(68.0, 68.0));
-            let av_tex = profile.user.avatar_url(128).and_then(|u| {
-                images.get_or_request(&u, ImageKind::Avatar, rt, on_image.clone())
-            });
-            if let Some(t) = av_tex {
-                ui.painter().image(
-                    t.id(),
-                    av_rect,
-                    egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                ui.painter()
-                    .circle_filled(av_center, 34.0, fallback_avatar_color(&profile.user.id));
-                let init: String = profile
-                    .user
-                    .display_name()
-                    .chars()
-                    .take(1)
-                    .collect::<String>()
-                    .to_uppercase();
-                ui.painter().text(
-                    av_center,
-                    Align2::CENTER_CENTER,
-                    init,
-                    FontId::proportional(26.0),
-                    Color32::WHITE,
-                );
-            }
-
-            // Status dot on avatar
-            let pres = state
-                .presences
-                .get(&profile.user.id)
-                .cloned()
-                .unwrap_or_default();
-            let dot_c = pos2(av_rect.max.x - 8.0, av_rect.max.y - 8.0);
-            ui.painter().circle_filled(dot_c, 10.0, theme.bg_floating);
-            ui.painter()
-                .circle_filled(dot_c, 7.0, status_color(pres.status, theme));
-
-            ui.add_space(42.0);
-
-            ScrollArea::vertical()
-                .id_salt("bc_prof_body")
-                .max_height(315.0)
-                .show(ui, |ui| {
-                    Frame::NONE.inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
-                        // Display name & username
-                        let headline = profile
-                            .guild_nick
-                            .as_deref()
-                            .unwrap_or_else(|| profile.user.display_name());
-                        ui.label(
-                            RichText::new(headline)
-                                .size(19.0)
-                                .strong()
-                                .color(theme.text_header),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("@{}", profile.user.username))
-                                    .size(13.0)
-                                    .color(theme.text_normal),
-                            );
-                            if !profile.pronouns.is_empty() {
-                                ui.label(
-                                    RichText::new(format!("- {}", profile.pronouns))
-                                        .size(12.5)
-                                        .color(theme.text_muted),
-                                );
-                            }
-                        });
-
-                        // Badges
-                        let mut badges = profile.user.badges();
-                        if profile.premium_since.is_some() {
-                            badges.push("Nitro");
-                        }
-                        if !badges.is_empty() {
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                for b in badges {
-                                    Frame::NONE
-                                        .fill(theme.bg_secondary)
-                                        .corner_radius(CornerRadius::same(4))
-                                        .inner_margin(Margin::symmetric(6, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(b).size(11.0).color(theme.accent),
-                                            );
-                                        });
-                                }
-                            });
-                        }
-
-                        // Custom Status
-                        if let Some(cs) = pres.custom_status.or(pres.activity_name) {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(cs).size(12.5).color(theme.text_normal));
-                        }
-
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
-                        // About Me / Bio
-                        if !profile.bio.is_empty() {
-                            ui.label(
-                                RichText::new("ABOUT ME")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(theme.text_muted),
-                            );
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(&profile.bio)
-                                    .size(13.0)
-                                    .color(theme.text_normal),
-                            );
-                            ui.add_space(8.0);
-                        }
-
-                        // Member Since
-                        ui.label(
-                            RichText::new("MEMBER SINCE")
-                                .size(11.0)
-                                .strong()
-                                .color(theme.text_muted),
-                        );
+                    // Interactive reaction pills
+                    if !msg.reactions.is_empty() {
                         ui.add_space(2.0);
-                        let created = snowflake_to_date_string(&profile.user.id);
-                        ui.label(
-                            RichText::new(format!("Discord: {created}"))
-                                .size(12.5)
-                                .color(theme.text_normal),
-                        );
-                        if let Some(joined) = &profile.guild_joined_at {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Server: {}",
-                                    &joined[..joined.len().min(10)]
-                                ))
-                                .size(12.5)
-                                .color(theme.text_normal),
-                            );
-                        }
-
-                        // Roles
-                        if !profile.guild_roles.is_empty() {
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("ROLES")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(theme.text_muted),
-                            );
-                            ui.add_space(3.0);
-                            ui.horizontal_wrapped(|ui| {
-                                for r in &profile.guild_roles {
-                                    let rc = if r.color != 0 {
-                                        rgb_from_u32(r.color)
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                            for rx in &msg.reactions {
+                                let bg = if rx.me {
+                                    theme.mention_bg
+                                } else {
+                                    theme.bg_secondary
+                                };
+                                let border = if rx.me {
+                                    theme.accent
+                                } else {
+                                    theme.border_subtle
+                                };
+                                let text = format!("{} {}", rx.emoji_name, rx.count);
+                                if styled_button_sized(
+                                    ui,
+                                    &text,
+                                    vec2((text.len() as f32 * 7.2 + 16.0).max(40.0), 24.0),
+                                    bg,
+                                    theme.bg_modifier_hover,
+                                    if rx.me {
+                                        theme.mention_fg
                                     } else {
-                                        theme.text_muted
-                                    };
-                                    Frame::NONE
-                                        .fill(theme.bg_secondary)
-                                        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
-                                        .corner_radius(CornerRadius::same(4))
-                                        .inner_margin(Margin::symmetric(6, 2))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                let (dr, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                                                ui.painter().circle_filled(dr.center(), 4.0, rc);
-                                                ui.label(
-                                                    RichText::new(&r.name)
-                                                        .size(11.5)
-                                                        .color(theme.text_normal),
-                                                );
-                                            });
-                                        });
+                                        theme.text_normal
+                                    },
+                                    Some(border),
+                                    12.0,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::ToggleReaction {
+                                        channel_id: msg.channel_id.clone(),
+                                        message_id: msg.id.clone(),
+                                        emoji_key: rx.api_key(),
+                                        add: !rx.me,
+                                    });
                                 }
-                            });
-                        }
-
-                        // Mutual info
-                        if !profile.mutual_guilds.is_empty() || profile.mutual_friends_count > 0 {
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "MUTUALS: {} Server(s), {} Friend(s)",
-                                    profile.mutual_guilds.len(),
-                                    profile.mutual_friends_count
-                                ))
-                                .size(11.0)
-                                .strong()
-                                .color(theme.text_muted),
-                            );
-                        }
-
-                        if profile.loading {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("Syncing extended profile details...")
-                                    .size(11.5)
-                                    .color(theme.text_muted),
-                            );
-                        } else if let Some(err) = &profile.error {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(err).size(11.0).color(theme.text_muted));
-                        }
-
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Message").size(13.0).color(Color32::WHITE),
-                                    )
-                                    .fill(theme.accent)
-                                    .corner_radius(CornerRadius::same(4)),
-                                )
-                                .clicked()
-                            {
-                                actions.push(UiAction::OpenDmWithUser(profile.user.id.clone()));
-                                keep_open = false;
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Copy ID").size(12.5).color(theme.text_normal),
-                                    )
-                                    .fill(theme.bg_secondary)
-                                    .corner_radius(CornerRadius::same(4)),
-                                )
-                                .clicked()
-                            {
-                                actions.push(UiAction::CopyText(profile.user.id.clone()));
                             }
                         });
-                        ui.add_space(10.0);
-                    });
+                    }
                 });
-        });
+            });
+        })
+        .response;
 
-    if !keep_open {
-        state.active_profile = None;
+    // Subtle row highlight + floating Discord hover action bar (ONLY when hovering this message!)
+    let hovered = ui.rect_contains_pointer(row_resp.rect);
+    if hovered {
+        // Left mention stripe or subtle tint overlay
+        if msg.mentions_me {
+            let bar = Rect::from_min_size(row_resp.rect.min, vec2(3.0, row_resp.rect.height()));
+            ui.painter().rect_filled(bar, CornerRadius::ZERO, theme.yellow);
+        }
+
+        let bar_w = if is_mine { 116.0 } else { 62.0 };
+        let bar_pos = pos2(
+            (row_resp.rect.max.x - bar_w - 14.0).max(row_resp.rect.min.x + 60.0),
+            row_resp.rect.min.y - 6.0,
+        );
+        Area::new(Id::new(("bc_msg_actions", &msg.id)))
+            .order(Order::Foreground)
+            .fixed_pos(bar_pos)
+            .show(ui.ctx(), |ui| {
+                Frame::new()
+                    .fill(theme.bg_floating)
+                    .corner_radius(CornerRadius::same(6))
+                    .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                    .inner_margin(Margin::symmetric(4, 2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if icon_button(
+                                ui,
+                                VectorIcon::Reply,
+                                24.0,
+                                false,
+                                "Reply",
+                                &theme,
+                            )
+                            .clicked()
+                            {
+                                state.replying_to = Some((
+                                    msg.id.clone(),
+                                    msg.author.display_name().to_string(),
+                                ));
+                            }
+                            if icon_button(
+                                ui,
+                                VectorIcon::Copy,
+                                24.0,
+                                false,
+                                "Copy message text",
+                                &theme,
+                            )
+                            .clicked()
+                            {
+                                actions.push(UiAction::CopyText(msg.content.clone()));
+                            }
+                            if is_mine {
+                                if icon_button(
+                                    ui,
+                                    VectorIcon::Edit,
+                                    24.0,
+                                    false,
+                                    "Edit message",
+                                    &theme,
+                                )
+                                .clicked()
+                                {
+                                    state.editing_msg =
+                                        Some((msg.id.clone(), msg.content.clone()));
+                                    state.composer_text = msg.content.clone();
+                                }
+                                if icon_button(
+                                    ui,
+                                    VectorIcon::Trash,
+                                    24.0,
+                                    false,
+                                    "Delete message",
+                                    &theme,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::DeleteMessage {
+                                        channel_id: msg.channel_id.clone(),
+                                        message_id: msg.id.clone(),
+                                    });
+                                }
+                            }
+                        });
+                    });
+            });
     }
 }
 
-fn render_friends_panel<F>(
+fn render_composer_dock(
+    ui: &mut Ui,
+    state: &mut BuffCordUiState,
+    ch: &DiscordChannel,
+    actions: &mut Vec<UiAction>,
+) {
+    let theme = state.theme.clone();
+
+    // Typing indicator line
+    if let Some(typers) = state.typing_users.get(&ch.id) {
+        if !typers.is_empty() {
+            let names: Vec<&str> = typers.iter().map(|(_, n, _)| n.as_str()).collect();
+            let text = match names.len() {
+                1 => format!("{} is typing...", names[0]),
+                2 => format!("{} and {} are typing...", names[0], names[1]),
+                _ => "Several people are typing...".to_string(),
+            };
+            ui.label(RichText::new(text).size(11.5).color(theme.text_muted));
+            ui.add_space(2.0);
+        }
+    }
+
+    // Reply / Edit / Attachment context pill bar
+    if let Some((_, author_name)) = state.replying_to.clone() {
+        Frame::new()
+            .fill(theme.bg_secondary)
+            .corner_radius(CornerRadius {
+                nw: 8,
+                ne: 8,
+                sw: 0,
+                se: 0,
+            })
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        RichText::new(format!("Replying to {author_name}"))
+                            .size(12.0)
+                            .color(theme.text_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, VectorIcon::Close, 20.0, false, "Cancel reply", &theme)
+                            .clicked()
+                        {
+                            state.replying_to = None;
+                        }
+                        let ping_lbl = if state.reply_ping { "@ ON" } else { "@ OFF" };
+                        let ping_col = if state.reply_ping {
+                            theme.accent
+                        } else {
+                            theme.text_muted
+                        };
+                        if styled_button_sized(
+                            ui,
+                            ping_lbl,
+                            vec2(52.0, 20.0),
+                            theme.bg_tertiary,
+                            theme.bg_modifier_hover,
+                            ping_col,
+                            None,
+                            10.5,
+                        )
+                        .clicked()
+                        {
+                            state.reply_ping = !state.reply_ping;
+                        }
+                    });
+                });
+            });
+    } else if state.editing_msg.is_some() {
+        Frame::new()
+            .fill(theme.bg_secondary)
+            .corner_radius(CornerRadius {
+                nw: 8,
+                ne: 8,
+                sw: 0,
+                se: 0,
+            })
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        RichText::new("Editing message — press ESC to cancel")
+                            .size(12.0)
+                            .color(theme.yellow),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, VectorIcon::Close, 20.0, false, "Cancel edit", &theme)
+                            .clicked()
+                        {
+                            state.editing_msg = None;
+                            state.composer_text.clear();
+                        }
+                    });
+                });
+            });
+    }
+
+    if let Some(att) = state.pending_attachment.clone() {
+        let fname = att
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment");
+        Frame::new()
+            .fill(theme.bg_secondary)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        RichText::new(format!("Attached: {fname}"))
+                            .size(12.0)
+                            .color(theme.text_header),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, VectorIcon::Close, 18.0, false, "Remove file", &theme)
+                            .clicked()
+                        {
+                            state.pending_attachment = None;
+                        }
+                    });
+                });
+            });
+        ui.add_space(4.0);
+    }
+
+    // Modern rounded Discord composer pill
+    Frame::new()
+        .fill(theme.bg_composer)
+        .corner_radius(CornerRadius::same(10))
+        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                if icon_button(
+                    ui,
+                    VectorIcon::Plus,
+                    28.0,
+                    false,
+                    "Attach a file",
+                    &theme,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::PickAttachmentFile);
+                }
+
+                let hint = if ch.guild_id.is_some() {
+                    format!("Message #{}", ch.name)
+                } else {
+                    format!("Message {}", ch.display_name())
+                };
+                let input_w = (ui.available_width() - 40.0).max(120.0);
+                let resp = ui.add(
+                    TextEdit::singleline(&mut state.composer_text)
+                        .frame(false)
+                        .desired_width(input_w)
+                        .font(FontId::proportional(14.0))
+                        .hint_text(RichText::new(hint).size(13.5).color(theme.text_muted)),
+                );
+
+                if resp.changed() && !state.composer_text.is_empty() {
+                    let should_type = state
+                        .last_typing_sent
+                        .is_none_or(|t| t.elapsed() > Duration::from_secs(7));
+                    if should_type {
+                        state.last_typing_sent = Some(Instant::now());
+                        actions.push(UiAction::TriggerTyping(ch.id.clone()));
+                    }
+                }
+
+                let send_pressed = (resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift))
+                    || icon_button(ui, VectorIcon::Send, 28.0, false, "Send message", &theme)
+                        .clicked();
+
+                if send_pressed {
+                    let text = state.composer_text.trim().to_string();
+                    let has_att = state.pending_attachment.is_some();
+                    if !text.is_empty() || has_att {
+                        if let Some((mid, _)) = state.editing_msg.take() {
+                            actions.push(UiAction::EditMessage {
+                                channel_id: ch.id.clone(),
+                                message_id: mid,
+                                content: text,
+                            });
+                        } else {
+                            let reply_to = state.replying_to.take().map(|(id, _)| id);
+                            let attachment = state.pending_attachment.take();
+                            actions.push(UiAction::SendMessage {
+                                channel_id: ch.id.clone(),
+                                content: text,
+                                reply_to,
+                                ping_reply: state.reply_ping,
+                                attachment,
+                            });
+                        }
+                        state.composer_text.clear();
+                        resp.request_focus();
+                    }
+                }
+            });
+        });
+}
+
+// ============================================================================
+// 6. FRIENDS VIEW & QUESTS VIEW
+// ============================================================================
+
+fn render_friends_view<F>(
     ui: &mut Ui,
     state: &mut BuffCordUiState,
     images: &mut ImageCache,
     rt: &tokio::runtime::Handle,
     on_image: &F,
-    theme: &BuffCordTheme,
     actions: &mut Vec<UiAction>,
 ) where
-    F: Fn(DecodedImage) + Clone + Send + 'static,
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
 {
-    Frame::NONE.inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Friends").size(16.0).strong().color(theme.text_header));
-            ui.add_space(12.0);
-            for (flt, lbl) in [
-                (FriendsFilter::Online, "Online"),
-                (FriendsFilter::All, "All"),
-                (FriendsFilter::Pending, "Pending"),
-                (FriendsFilter::Blocked, "Blocked"),
-            ] {
-                let sel = state.friends_filter == flt;
-                if ui
-                    .selectable_label(sel, RichText::new(lbl).size(13.0))
-                    .clicked()
-                {
-                    state.friends_filter = flt;
-                }
-            }
-        });
-    });
-    ui.separator();
+    let theme = state.theme.clone();
 
-    let rels = state.relationships.clone();
-    ScrollArea::vertical().id_salt("bc_friends_scroll").show(ui, |ui| {
-        Frame::NONE.inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
-            let mut count = 0;
-            for r in rels {
-                let st = state
-                    .presences
-                    .get(&r.user.id)
-                    .map(|p| p.status)
-                    .unwrap_or(PresenceStatus::Offline);
-                let show = match state.friends_filter {
-                    FriendsFilter::Online => r.kind == 1 && st != PresenceStatus::Offline,
+    // Header
+    egui::TopBottomPanel::top("bc_friends_header")
+        .exact_height(48.0)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(theme.bg_primary)
+                .inner_margin(Margin::symmetric(18, 8)),
+        )
+        .show_inside(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                paint_icon(ui.painter(), ir, VectorIcon::Users, theme.text_header);
+                ui.label(
+                    RichText::new("Friends")
+                        .strong()
+                        .size(15.0)
+                        .color(theme.text_header),
+                );
+                ui.add_space(12.0);
+                for (tab, lbl) in [
+                    (FriendsFilter::Online, "Online"),
+                    (FriendsFilter::All, "All"),
+                    (FriendsFilter::Pending, "Pending"),
+                    (FriendsFilter::Blocked, "Blocked"),
+                ] {
+                    let active = state.friends_filter == tab;
+                    if styled_button_sized(
+                        ui,
+                        lbl,
+                        vec2(72.0, 26.0),
+                        if active {
+                            theme.bg_modifier_selected
+                        } else {
+                            Color32::TRANSPARENT
+                        },
+                        theme.bg_modifier_hover,
+                        if active {
+                            theme.text_header
+                        } else {
+                            theme.text_muted
+                        },
+                        None,
+                        12.5,
+                    )
+                    .clicked()
+                    {
+                        state.friends_filter = tab;
+                    }
+                }
+            });
+        });
+
+    egui::CentralPanel::default()
+        .frame(
+            Frame::new()
+                .fill(theme.bg_primary)
+                .inner_margin(Margin::symmetric(20, 12)),
+        )
+        .show_inside(ui, |ui| {
+            hairline_h(ui, theme.border_subtle);
+            ui.add_space(10.0);
+
+            let filtered: Vec<Relationship> = state
+                .relationships
+                .iter()
+                .filter(|r| match state.friends_filter {
+                    FriendsFilter::Online => {
+                        r.kind == 1
+                            && state
+                                .presences
+                                .get(&r.user.id)
+                                .is_some_and(|p| p.status != PresenceStatus::Offline)
+                    }
                     FriendsFilter::All => r.kind == 1,
                     FriendsFilter::Pending => r.kind == 3 || r.kind == 4,
                     FriendsFilter::Blocked => r.kind == 2,
-                };
-                if !show {
-                    continue;
-                }
-                count += 1;
-                Frame::NONE
-                    .fill(theme.bg_secondary)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let tex = r.user.avatar_url(64).and_then(|u| {
-                                images.get_or_request(&u, ImageKind::Avatar, rt, on_image.clone())
-                            });
-                            let init: String = r.user.display_name().chars().take(1).collect::<String>().to_uppercase();
-                            let av = paint_avatar(
-                                ui,
-                                34.0,
-                                tex,
-                                &r.user.id,
-                                &init,
-                                Some((st, theme.bg_secondary)),
-                                theme,
-                            );
-                            if av.clicked() {
-                                actions.push(UiAction::OpenUserProfile {
-                                    user_id: r.user.id.clone(),
-                                    guild_id: None,
-                                });
-                            }
-                            ui.add_space(6.0);
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(r.user.display_name())
-                                        .size(14.0)
-                                        .strong()
-                                        .color(theme.text_header),
-                                );
-                                ui.label(
-                                    RichText::new(format!("@{} - {}", r.user.username, st.label()))
-                                        .size(11.5)
-                                        .color(theme.text_muted),
-                                );
-                            });
+                })
+                .cloned()
+                .collect();
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if r.kind == 3 && ui.button("Accept").clicked() {
-                                    actions.push(UiAction::AcceptFriend(r.user.id.clone()));
-                                }
-                                if ui.button("Remove").clicked() {
-                                    actions.push(UiAction::RemoveRelationship(r.user.id.clone()));
-                                }
-                                if r.kind == 1 && ui.button("Message").clicked() {
-                                    actions.push(UiAction::OpenDmWithUser(r.user.id.clone()));
-                                }
-                            });
+            ui.label(
+                RichText::new(format!("{:?} — {}", state.friends_filter, filtered.len())
+                    .to_uppercase())
+                .strong()
+                .size(11.0)
+                .color(theme.text_muted),
+            );
+            ui.add_space(8.0);
+
+            ScrollArea::vertical()
+                .id_salt("bc_friends_list")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if filtered.is_empty() {
+                        ui.add_space(24.0);
+                        ui.label(
+                            RichText::new("No users match this filter right now.")
+                                .size(13.0)
+                                .color(theme.text_muted),
+                        );
+                        return;
+                    }
+
+                    for rel in filtered {
+                        let st = state
+                            .presences
+                            .get(&rel.user.id)
+                            .map(|p| p.status)
+                            .unwrap_or(PresenceStatus::Offline);
+                        let av_tex = rel.user.avatar_url(64).and_then(|url| {
+                            images
+                                .get_or_request(&url, ImageKind::Avatar, rt, on_image.clone())
+                                .cloned()
                         });
-                    });
-                ui.add_space(6.0);
-            }
 
-            if count == 0 {
-                ui.label(
-                    RichText::new("No users in this filter.")
-                        .size(13.5)
-                        .color(theme.text_muted),
-                );
-            }
+                        Frame::new()
+                            .fill(theme.bg_secondary)
+                            .corner_radius(CornerRadius::same(8))
+                            .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    if paint_avatar(
+                                        ui,
+                                        34.0,
+                                        av_tex.as_ref(),
+                                        &rel.user.id,
+                                        &rel.user.initial(),
+                                        Some((st, theme.bg_secondary)),
+                                        &theme,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(UiAction::OpenUserProfile {
+                                            user_id: rel.user.id.clone(),
+                                            guild_id: None,
+                                        });
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.label(
+                                            RichText::new(rel.user.display_name())
+                                                .strong()
+                                                .size(13.5)
+                                                .color(theme.text_header),
+                                        );
+                                        let st_label = match rel.kind {
+                                            3 => "Incoming Friend Request",
+                                            4 => "Outgoing Friend Request",
+                                            2 => "Blocked",
+                                            _ => match st {
+                                                PresenceStatus::Online => "Online",
+                                                PresenceStatus::Idle => "Idle",
+                                                PresenceStatus::Dnd => "Do Not Disturb",
+                                                PresenceStatus::Offline => "Offline",
+                                            },
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "@{} — {st_label}",
+                                                rel.user.username
+                                            ))
+                                            .size(11.5)
+                                            .color(theme.text_muted),
+                                        );
+                                    });
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if rel.kind == 3 {
+                                            if danger_button(ui, "Ignore", &theme).clicked() {
+                                                actions.push(UiAction::RemoveRelationship(
+                                                    rel.user.id.clone(),
+                                                ));
+                                            }
+                                            if success_button(ui, "Accept", &theme).clicked() {
+                                                actions.push(UiAction::AcceptFriend(
+                                                    rel.user.id.clone(),
+                                                ));
+                                            }
+                                        } else if rel.kind == 1 {
+                                            if secondary_button(ui, "Message", &theme).clicked() {
+                                                actions.push(UiAction::OpenDmWithUser(
+                                                    rel.user.id.clone(),
+                                                ));
+                                            }
+                                        } else if secondary_button(ui, "Remove", &theme).clicked() {
+                                            actions.push(UiAction::RemoveRelationship(
+                                                rel.user.id.clone(),
+                                            ));
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
         });
-    });
 }
 
-fn render_quests_panel(
-    ui: &mut Ui,
-    state: &mut BuffCordUiState,
-    theme: &BuffCordTheme,
-    actions: &mut Vec<UiAction>,
-) {
-    Frame::NONE.inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Discord Quests").size(16.0).strong().color(theme.text_header));
-            if ui.button("Refresh").clicked() {
-                state.quests_loading = true;
-                actions.push(UiAction::LoadQuests);
-            }
-        });
-    });
-    ui.separator();
+fn render_quests_view(ui: &mut Ui, state: &mut BuffCordUiState, actions: &mut Vec<UiAction>) {
+    let theme = state.theme.clone();
 
-    ScrollArea::vertical().id_salt("bc_quests_scroll").show(ui, |ui| {
-        Frame::NONE.inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+    egui::TopBottomPanel::top("bc_quests_header")
+        .exact_height(48.0)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .fill(theme.bg_primary)
+                .inner_margin(Margin::symmetric(18, 8)),
+        )
+        .show_inside(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                paint_icon(ui.painter(), ir, VectorIcon::Quest, theme.accent);
+                ui.label(
+                    RichText::new("Discord Quests")
+                        .strong()
+                        .size(15.0)
+                        .color(theme.text_header),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, "Refresh Quests", &theme).clicked() {
+                        state.quests_loading = true;
+                        actions.push(UiAction::LoadQuests);
+                    }
+                });
+            });
+        });
+
+    egui::CentralPanel::default()
+        .frame(
+            Frame::new()
+                .fill(theme.bg_primary)
+                .inner_margin(Margin::symmetric(20, 12)),
+        )
+        .show_inside(ui, |ui| {
+            hairline_h(ui, theme.border_subtle);
+            ui.add_space(12.0);
+
             if state.quests_loading {
-                ui.label(RichText::new("Loading active Discord Quests...").color(theme.text_muted));
+                ui.label(
+                    RichText::new("Loading active Discord Quests...")
+                        .size(13.0)
+                        .color(theme.text_muted),
+                );
                 return;
             }
             if let Some(err) = &state.quests_error {
-                ui.label(RichText::new(err).color(theme.red));
+                ui.label(RichText::new(err).size(13.0).color(theme.red));
                 return;
             }
             if state.quests.is_empty() {
                 ui.label(
-                    RichText::new("No active Quests available for your account right now.")
-                        .size(13.5)
+                    RichText::new("No active Quests returned for your account right now.")
+                        .size(13.0)
                         .color(theme.text_muted),
                 );
                 return;
             }
-            for q in &state.quests {
-                Frame::NONE
-                    .fill(theme.bg_secondary)
-                    .stroke(Stroke::new(1.0_f32, theme.border_subtle))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(&q.title).size(15.0).strong().color(theme.text_header));
-                        if !q.game_title.is_empty() {
-                            ui.label(
-                                RichText::new(format!("Game: {}", q.game_title))
-                                    .size(12.5)
-                                    .color(theme.text_muted),
-                            );
-                        }
-                        ui.label(
-                            RichText::new(format!("Reward: {}", q.reward_name))
-                                .size(13.0)
-                                .color(theme.accent),
-                        );
-                        ui.add_space(6.0);
-                        let status_lbl = if q.completed {
-                            "Completed".to_string()
-                        } else if q.enrolled {
-                            format!("In Progress ({:.0}%)", q.progress_pct)
-                        } else {
-                            "Available".to_string()
-                        };
-                        ui.add(egui::ProgressBar::new(q.progress_pct / 100.0).text(status_lbl));
-                    });
-                ui.add_space(8.0);
-            }
-        });
-    });
-}
 
-fn render_account_menu(
-    ctx: &egui::Context,
-    state: &mut BuffCordUiState,
-    accounts: &AccountStore,
-    theme: &BuffCordTheme,
-    actions: &mut Vec<UiAction>,
-) {
-    egui::Area::new(egui::Id::new("bc_account_dropdown"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos2(10.0, 36.0))
-        .show(ctx, |ui| {
-            Frame::NONE
-                .fill(theme.bg_floating)
-                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(8))
+            ScrollArea::vertical()
+                .id_salt("bc_quests_scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_width(240.0);
-                    ui.label(
-                        RichText::new("ACCOUNTS")
-                            .size(11.0)
-                            .strong()
-                            .color(theme.text_muted),
-                    );
-                    ui.add_space(4.0);
-                    for acc in accounts.public_list() {
-                        ui.horizontal(|ui| {
-                            let label = if acc.is_active {
-                                format!("{} (@{}) [Active]", acc.display_name, acc.username)
-                            } else {
-                                format!("{} (@{})", acc.display_name, acc.username)
-                            };
-                            if ui.selectable_label(acc.is_active, label).clicked() {
-                                state.show_account_menu = false;
-                                if !acc.is_active {
-                                    actions.push(UiAction::SwitchAccount(acc.profile_id.clone()));
-                                }
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button(ui, VectorIcon::Close, 20.0, false, "Remove", theme)
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::RemoveAccount(acc.profile_id.clone()));
-                                }
-                            });
-                        });
-                    }
-                    ui.separator();
-                    let reset_armed = ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.modifiers.alt)
-                        || crate::memory::ctrl_shift_alt_held();
-                    if reset_armed {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Factory Reset BuffCord")
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(theme.red),
-                            )
-                            .on_hover_text(
-                                "Ctrl+Shift+Alt held: click to completely factory reset BuffCord and wipe all local data.",
-                            )
-                            .clicked()
-                        {
-                            state.show_account_menu = false;
-                            actions.push(UiAction::FactoryReset);
-                        }
-                    } else if ui
-                        .button("+ Add Discord Account")
-                        .on_hover_text("Add another Discord account (Hold Ctrl+Shift+Alt + click to factory reset BuffCord)")
-                        .clicked()
-                    {
-                        state.show_account_menu = false;
-                        actions.push(UiAction::StartAddAccount);
-                    }
-                });
-        });
-}
-
-fn render_status_menu(
-    ctx: &egui::Context,
-    state: &mut BuffCordUiState,
-    theme: &BuffCordTheme,
-    actions: &mut Vec<UiAction>,
-) {
-    egui::Window::new("Set Status")
-        .id(egui::Id::new("bc_status_pop"))
-        .title_bar(false)
-        .resizable(false)
-        .collapsible(false)
-        .anchor(Align2::LEFT_BOTTOM, vec2(74.0, -58.0))
-        .frame(
-            Frame::NONE
-                .fill(theme.bg_floating)
-                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(8)),
-        )
-        .show(ctx, |ui| {
-            for st in [
-                PresenceStatus::Online,
-                PresenceStatus::Idle,
-                PresenceStatus::Dnd,
-                PresenceStatus::Offline,
-            ] {
-                let lbl = if st == PresenceStatus::Offline {
-                    "Invisible"
-                } else {
-                    st.label()
-                };
-                if ui.selectable_label(state.self_status == st, lbl).clicked() {
-                    state.self_status = st;
-                    state.show_status_menu = false;
-                    actions.push(UiAction::SetPresence(st));
-                }
-            }
-        });
-}
-
-fn render_pins_window(
-    ctx: &egui::Context,
-    state: &mut BuffCordUiState,
-    theme: &BuffCordTheme,
-    _actions: &mut Vec<UiAction>,
-) {
-    let mut open = state.show_pins;
-    egui::Window::new("Pinned Messages")
-        .open(&mut open)
-        .default_size(vec2(420.0, 440.0))
-        .show(ctx, |ui| {
-            if state.pins_loading {
-                ui.label(RichText::new("Loading pinned messages...").color(theme.text_muted));
-            } else if state.pins_messages.is_empty() {
-                ui.label(RichText::new("No pinned messages in this channel.").color(theme.text_muted));
-            } else {
-                ScrollArea::vertical().show(ui, |ui| {
-                    for m in &state.pins_messages {
-                        Frame::NONE
+                    for q in &state.quests {
+                        Frame::new()
                             .fill(theme.bg_secondary)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::same(10))
+                            .corner_radius(CornerRadius::same(10))
+                            .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                            .inner_margin(Margin::same(16))
                             .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}  ({})",
-                                        m.author.display_name(),
-                                        format_message_timestamp(&m.timestamp)
-                                    ))
-                                    .size(12.5)
-                                    .strong()
-                                    .color(theme.text_header),
-                                );
-                                ui.label(RichText::new(&m.content).size(13.0).color(theme.text_normal));
+                                ui.vertical(|ui| {
+                                    ui.horizontal_centered(|ui| {
+                                        ui.label(
+                                            RichText::new(&q.title)
+                                                .strong()
+                                                .size(14.5)
+                                                .color(theme.text_header),
+                                        );
+                                        if q.completed {
+                                            pill_badge(ui, "COMPLETED", theme.green, Color32::WHITE);
+                                        } else if q.enrolled {
+                                            pill_badge(ui, "ENROLLED", theme.accent, Color32::WHITE);
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Game: {}  |  Reward: {}",
+                                            q.game_title, q.reward_name
+                                        ))
+                                        .size(12.0)
+                                        .color(theme.text_muted),
+                                    );
+                                    ui.add_space(8.0);
+                                    let bar_w = ui.available_width().min(360.0);
+                                    let (br, _) =
+                                        ui.allocate_exact_size(vec2(bar_w, 8.0), Sense::hover());
+                                    ui.painter().rect_filled(
+                                        br,
+                                        CornerRadius::same(4),
+                                        theme.bg_tertiary,
+                                    );
+                                    let fill_w = bar_w * (q.progress_pct.clamp(0.0, 100.0) / 100.0);
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(br.min, vec2(fill_w, 8.0)),
+                                        CornerRadius::same(4),
+                                        theme.accent,
+                                    );
+                                });
                             });
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
                     }
                 });
-            }
         });
-    state.show_pins = open;
 }
 
-fn render_search_window(
-    ctx: &egui::Context,
-    state: &mut BuffCordUiState,
-    theme: &BuffCordTheme,
-    actions: &mut Vec<UiAction>,
-) {
-    let mut open = state.show_search_results;
-    egui::Window::new(format!("Search: {}", state.search_query))
-        .open(&mut open)
-        .default_size(vec2(460.0, 460.0))
-        .show(ctx, |ui| {
-            if state.search_loading {
-                ui.label(RichText::new("Searching...").color(theme.text_muted));
-            } else if state.search_results.is_empty() {
-                ui.label(RichText::new("No messages matched your query.").color(theme.text_muted));
-            } else {
-                ScrollArea::vertical().show(ui, |ui| {
-                    for m in state.search_results.clone() {
-                        let r = Frame::NONE
-                            .fill(theme.bg_secondary)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}  ({})",
-                                        m.author.display_name(),
-                                        format_message_timestamp(&m.timestamp)
-                                    ))
-                                    .size(12.5)
-                                    .strong()
-                                    .color(theme.text_header),
-                                );
-                                ui.label(RichText::new(&m.content).size(13.0).color(theme.text_normal));
-                            })
-                            .response
-                            .interact(Sense::click());
-                        if r.clicked() {
-                            state.selected_channel_id = Some(m.channel_id.clone());
-                            state.main_view = MainView::Chat;
-                            actions.push(UiAction::SelectChannel {
-                                guild_id: state.selected_guild_id.clone(),
-                                channel_id: m.channel_id,
-                            });
-                        }
-                        ui.add_space(6.0);
-                    }
-                });
-            }
-        });
-    state.show_search_results = open;
-}
+// ============================================================================
+// 7. FULL-WINDOW DISCORD-STYLE SETTINGS VIEW (ZERO HORIZONTAL SPRAWL!)
+// ============================================================================
 
-fn render_settings_modal(
+fn render_settings_view(
     ctx: &egui::Context,
     state: &mut BuffCordUiState,
     config: &mut BuffCordConfig,
     accounts: &AccountStore,
-    theme: &BuffCordTheme,
     actions: &mut Vec<UiAction>,
+    factory_chord: bool,
 ) {
-    let mut keep_open = true;
-    egui::Window::new("BuffCord Settings")
-        .id(egui::Id::new("bc_settings_modal"))
-        .title_bar(false)
-        .resizable(true)
-        .collapsible(false)
-        .default_size(vec2(820.0, 560.0))
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+    let theme = state.theme.clone();
+
+    // Left Settings Navigation Sidebar (232px)
+    egui::SidePanel::left("bc_settings_nav")
+        .exact_width(232.0)
+        .resizable(false)
+        .show_separator_line(false)
         .frame(
-            Frame::NONE
-                .fill(theme.bg_primary)
+            Frame::new()
+                .fill(theme.bg_secondary)
                 .stroke(Stroke::new(1.0_f32, theme.border_subtle))
-                .corner_radius(CornerRadius::same(8)),
+                .inner_margin(Margin::symmetric(14, 18)),
         )
         .show(ctx, |ui| {
-            ui.horizontal_top(|ui| {
-                // Left sidebar tabs (185px)
-                Frame::NONE
-                    .fill(theme.bg_secondary)
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(170.0);
-                        ui.set_min_height(520.0);
-                        ui.label(
-                            RichText::new("BUFFCORD")
-                                .size(11.0)
-                                .strong()
-                                .color(theme.text_muted),
-                        );
-                        ui.add_space(6.0);
-                        for (tab, label) in [
-                            (SettingsTab::Plugins, "Plugins"),
-                            (SettingsTab::GameMode, "Game Mode"),
-                            (SettingsTab::Accounts, "Accounts"),
-                            (SettingsTab::QuickCss, "QuickCSS"),
-                            (SettingsTab::EditProfile, "Edit Profile"),
-                            (SettingsTab::About, "About"),
-                        ] {
-                            let active = state.settings_tab == tab;
-                            if ui
-                                .add_sized(
-                                    vec2(160.0, 30.0),
-                                    egui::SelectableLabel::new(
-                                        active,
-                                        RichText::new(label).size(13.5),
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                state.settings_tab = tab;
-                            }
-                        }
+            ui.vertical(|ui| {
+                ui.horizontal_centered(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(ir, CornerRadius::same(5), theme.accent);
+                    paint_icon(
+                        ui.painter(),
+                        ir.shrink(4.0),
+                        VectorIcon::Lightning,
+                        Color32::WHITE,
+                    );
+                    ui.label(
+                        RichText::new("BuffCord Settings")
+                            .strong()
+                            .size(14.5)
+                            .color(theme.text_header),
+                    );
+                });
 
-                        ui.add_space(210.0);
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("BuffCord v{}\nMade by Buffer", state.version))
-                                .size(11.0)
-                                .color(theme.text_muted),
-                        );
-                    });
+                ui.add_space(16.0);
+                settings_section_header(ui, "BUFFCORD", &theme);
+                let enabled_plugins = BUILTIN_PLUGINS
+                    .iter()
+                    .filter(|p| config.is_plugin_enabled(p.id))
+                    .count();
+                settings_nav_item(
+                    ui,
+                    "Plugins",
+                    Some(format!("{enabled_plugins}/{}", BUILTIN_PLUGINS.len())),
+                    state.settings_tab == SettingsTab::Plugins,
+                    &theme,
+                    || state.settings_tab = SettingsTab::Plugins,
+                );
+                settings_nav_item(
+                    ui,
+                    "Game Mode & RAM",
+                    None,
+                    state.settings_tab == SettingsTab::GameMode,
+                    &theme,
+                    || state.settings_tab = SettingsTab::GameMode,
+                );
+                settings_nav_item(
+                    ui,
+                    "QuickCSS Themes",
+                    None,
+                    state.settings_tab == SettingsTab::QuickCss,
+                    &theme,
+                    || state.settings_tab = SettingsTab::QuickCss,
+                );
 
-                // Right settings content
-                Frame::NONE.inner_margin(Margin::same(18)).show(ui, |ui| {
-                    ui.set_min_width(590.0);
-                    ui.set_min_height(520.0);
+                ui.add_space(14.0);
+                hairline_h(ui, theme.border_subtle);
+                ui.add_space(12.0);
+                settings_section_header(ui, "USER SETTINGS", &theme);
+                settings_nav_item(
+                    ui,
+                    "My Profile",
+                    None,
+                    state.settings_tab == SettingsTab::EditProfile,
+                    &theme,
+                    || state.settings_tab = SettingsTab::EditProfile,
+                );
+                settings_nav_item(
+                    ui,
+                    "Accounts",
+                    Some(accounts.accounts.len().to_string()),
+                    state.settings_tab == SettingsTab::Accounts,
+                    &theme,
+                    || state.settings_tab = SettingsTab::Accounts,
+                );
 
-                    ui.horizontal(|ui| {
-                        let title = match state.settings_tab {
-                            SettingsTab::Plugins => "Plugins (Vencord-Inspired)",
-                            SettingsTab::GameMode => "Game Mode Strip & Ping Daemon",
-                            SettingsTab::Accounts => "Accounts",
-                            SettingsTab::QuickCss => "QuickCSS Theme Engine",
-                            SettingsTab::EditProfile => "Edit Discord Profile",
-                            SettingsTab::About => "About BuffCord",
-                        };
-                        ui.label(RichText::new(title).size(18.0).strong().color(theme.text_header));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Close (ESC)").clicked() {
-                                keep_open = false;
-                            }
-                        });
-                    });
-                    ui.separator();
-                    ui.add_space(6.0);
+                ui.add_space(14.0);
+                hairline_h(ui, theme.border_subtle);
+                ui.add_space(12.0);
+                settings_section_header(ui, "APPLICATION", &theme);
+                settings_nav_item(
+                    ui,
+                    "About BuffCord",
+                    None,
+                    state.settings_tab == SettingsTab::About,
+                    &theme,
+                    || state.settings_tab = SettingsTab::About,
+                );
 
-                    ScrollArea::vertical().id_salt("bc_settings_body").show(ui, |ui| {
-                        match state.settings_tab {
-                            SettingsTab::Plugins => {
-                                let mut changed = false;
-                                for p in BUILTIN_PLUGINS {
-                                    let mut on = config.is_plugin_enabled(p.id);
-                                    Frame::NONE
-                                        .fill(theme.bg_secondary)
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::same(10))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.set_max_width(480.0);
-                                                    ui.label(
-                                                        RichText::new(format!("{}  [{}]", p.name, p.category))
-                                                            .size(13.5)
-                                                            .strong()
-                                                            .color(theme.text_header),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(p.description)
-                                                            .size(12.0)
-                                                            .color(theme.text_muted),
-                                                    );
-                                                });
-                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                    if discord_switch(ui, &mut on, theme).changed() {
-                                                        config.plugins.insert(p.id.to_string(), on);
-                                                        changed = true;
-                                                    }
-                                                });
-                                            });
-                                        });
-                                    ui.add_space(6.0);
-                                }
-                                if changed {
-                                    state.recompute_theme(config);
-                                    actions.push(UiAction::SaveConfig);
-                                }
-                            }
-                            SettingsTab::GameMode => {
-                                let mut changed = false;
-                                let gm = &mut config.game_mode;
-
-                                changed |= settings_toggle_row(
-                                    ui,
-                                    "Auto-strip when switching to a game or another window",
-                                    "Drops backbuffer & trims RAM to ~5-10 MB (0% CPU/GPU) while keeping the pure-Rust Gateway ping listener alive.",
-                                    &mut gm.auto_hibernate,
-                                    theme,
-                                );
-                                changed |= settings_toggle_row(
-                                    ui,
-                                    "Play default Discord ping sound on pings",
-                                    "Plays Discord's ping sound natively via Win32 audio when pinged in Game Mode.",
-                                    &mut gm.play_ping_sound,
-                                    theme,
-                                );
-                                changed |= settings_toggle_row(
-                                    ui,
-                                    "Show Windows Toast notifications",
-                                    "Displays native Windows 10/11 alerts for DMs, @mentions, and replies.",
-                                    &mut gm.show_toast_notifications,
-                                    theme,
-                                );
-                                changed |= settings_toggle_row(
-                                    ui,
-                                    "Alert on @everyone and @here",
-                                    "Triggers Game Mode ping alerts for server-wide @everyone/@here mentions.",
-                                    &mut gm.alert_on_everyone,
-                                    theme,
-                                );
-                                changed |= settings_toggle_row(
-                                    ui,
-                                    "Flash taskbar on ping",
-                                    "Highlights BuffCord on the Windows taskbar when a ping arrives.",
-                                    &mut gm.flash_taskbar_on_ping,
-                                    theme,
-                                );
-                                changed |= settings_toggle_row(
-                                    ui,
-                                    "Close button minimizes to system tray",
-                                    "Keeps BuffCord listening for pings in the background when you click X.",
-                                    &mut gm.close_to_tray,
-                                    theme,
-                                );
-
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Test Ping Sound & Alert")
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(theme.accent),
-                                        )
-                                        .clicked()
-                                    {
-                                        actions.push(UiAction::TestPing);
-                                    }
-                                    if ui.button("Strip to Game Mode Now").clicked() {
-                                        keep_open = false;
-                                        actions.push(UiAction::StripNow);
-                                    }
-                                });
-
-                                if changed {
-                                    actions.push(UiAction::SaveConfig);
-                                }
-                            }
-                            SettingsTab::Accounts => {
-                                ui.label(
-                                    RichText::new(
-                                        "All saved Discord accounts are encrypted with Windows DPAPI. Switch accounts in under a second.",
-                                    )
-                                    .size(12.5)
-                                    .color(theme.text_muted),
-                                );
-                                ui.add_space(10.0);
-                                for acc in accounts.public_list() {
-                                    Frame::NONE
-                                        .fill(theme.bg_secondary)
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::same(10))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.label(
-                                                        RichText::new(&acc.display_name)
-                                                            .size(14.0)
-                                                            .strong()
-                                                            .color(theme.text_header),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(format!("@{}", acc.username))
-                                                            .size(12.0)
-                                                            .color(theme.text_muted),
-                                                    );
-                                                });
-                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                    if ui.button("Remove").clicked() {
-                                                        actions.push(UiAction::RemoveAccount(
-                                                            acc.profile_id.clone(),
-                                                        ));
-                                                    }
-                                                    if acc.is_active {
-                                                        ui.label(
-                                                            RichText::new("Active")
-                                                                .strong()
-                                                                .color(theme.green),
-                                                        );
-                                                    } else if ui.button("Switch").clicked() {
-                                                        keep_open = false;
-                                                        actions.push(UiAction::SwitchAccount(
-                                                            acc.profile_id.clone(),
-                                                        ));
-                                                    }
-                                                });
-                                            });
-                                        });
-                                    ui.add_space(6.0);
-                                }
-                                ui.add_space(8.0);
-                                let reset_armed = ui.input(|i| {
-                                    i.modifiers.ctrl && i.modifiers.shift && i.modifiers.alt
-                                }) || crate::memory::ctrl_shift_alt_held();
-                                if reset_armed {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Factory Reset BuffCord")
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(theme.red),
-                                        )
-                                        .on_hover_text(
-                                            "Ctrl+Shift+Alt held: click to completely factory reset BuffCord and wipe all local data.",
-                                        )
-                                        .clicked()
-                                    {
-                                        keep_open = false;
-                                        actions.push(UiAction::FactoryReset);
-                                    }
-                                } else if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("+ Add Another Discord Account")
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(theme.accent),
-                                    )
-                                    .on_hover_text(
-                                        "Add another Discord account (Hold Ctrl+Shift+Alt + click to factory reset BuffCord)",
-                                    )
-                                    .clicked()
-                                {
-                                    keep_open = false;
-                                    actions.push(UiAction::StartAddAccount);
-                                }
-                            }
-                            SettingsTab::QuickCss => {
-                                ui.label(
-                                    RichText::new(
-                                        "Pure-Rust CSS Theme Engine: supports Discord :root variables (--background-primary, --background-secondary, --background-tertiary, --brand-experiment, --text-normal, --radius) and selectors (.chat, .sidebar, .guilds, .composer, .profile-card, .message:hover).",
-                                    )
-                                    .size(12.0)
-                                    .color(theme.text_muted),
-                                );
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    if ui.button("Default Discord Dark").clicked() {
-                                        state.quick_css_draft.clear();
-                                        config.quick_css.clear();
-                                        state.recompute_theme(config);
-                                        actions.push(UiAction::SaveConfig);
-                                    }
-                                    if ui.button("Preset: Midnight Obsidian").clicked() {
-                                        state.quick_css_draft = PRESET_MIDNIGHT_CSS.to_string();
-                                        config.quick_css = state.quick_css_draft.clone();
-                                        state.recompute_theme(config);
-                                        actions.push(UiAction::SaveConfig);
-                                    }
-                                    if ui.button("Preset: Pure OLED Black").clicked() {
-                                        state.quick_css_draft = PRESET_OLED_BLACK_CSS.to_string();
-                                        config.quick_css = state.quick_css_draft.clone();
-                                        state.recompute_theme(config);
-                                        actions.push(UiAction::SaveConfig);
-                                    }
-                                });
-                                ui.add_space(6.0);
-                                let resp = ui.add_sized(
-                                    vec2(560.0, 290.0),
-                                    TextEdit::multiline(&mut state.quick_css_draft)
-                                        .code_editor()
-                                        .font(FontId::monospace(12.5)),
-                                );
-                                if resp.changed() {
-                                    config.quick_css = state.quick_css_draft.clone();
-                                    state.recompute_theme(config);
-                                }
-                                ui.add_space(8.0);
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Apply & Save CSS").color(Color32::WHITE),
-                                        )
-                                        .fill(theme.accent),
-                                    )
-                                    .clicked()
-                                {
-                                    config.quick_css = state.quick_css_draft.clone();
-                                    state.recompute_theme(config);
-                                    actions.push(UiAction::SaveConfig);
-                                    state.notify_banner("QuickCSS applied and saved.");
-                                }
-                            }
-                            SettingsTab::EditProfile => {
-                                ui.label(
-                                    RichText::new("Update your Discord display name, pronouns, and About Me bio directly from BuffCord.")
-                                        .size(12.5)
-                                        .color(theme.text_muted),
-                                );
-                                ui.add_space(10.0);
-                                ui.label("Display Name");
-                                ui.add_sized(
-                                    vec2(380.0, 28.0),
-                                    TextEdit::singleline(&mut state.edit_display_name),
-                                );
-                                ui.add_space(6.0);
-                                ui.label("Pronouns");
-                                ui.add_sized(
-                                    vec2(380.0, 28.0),
-                                    TextEdit::singleline(&mut state.edit_pronouns),
-                                );
-                                ui.add_space(6.0);
-                                ui.label("About Me / Bio");
-                                ui.add_sized(
-                                    vec2(480.0, 90.0),
-                                    TextEdit::multiline(&mut state.edit_bio),
-                                );
-                                ui.add_space(10.0);
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Save Profile Changes")
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(theme.accent),
-                                    )
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::SaveOwnProfile {
-                                        global_name: state.edit_display_name.clone(),
-                                        bio: state.edit_bio.clone(),
-                                        pronouns: state.edit_pronouns.clone(),
-                                    });
-                                }
-                                if let Some(msg) = &state.edit_profile_status {
-                                    ui.add_space(6.0);
-                                    ui.label(RichText::new(msg).color(theme.green));
-                                }
-                            }
-                            SettingsTab::About => {
-                                ui.label(
-                                    RichText::new(format!("BuffCord v{} by Buffer", state.version))
-                                        .size(17.0)
-                                        .strong()
-                                        .color(theme.text_header),
-                                );
-                                ui.add_space(8.0);
-                                ui.label(
-                                    "100% pure-Rust native Windows Discord client (zero Electron, zero always-on Chromium WebView2, zero GPU driver RAM bloat).",
-                                );
-                                ui.add_space(6.0);
-                                ui.label(format!(
-                                    "Live RAM footprint: {} MB total across {} process(es) (Rust core: {} MB).",
-                                    state.ram.total_mb, state.ram.process_count, state.ram.host_mb
-                                ));
-                                ui.add_space(6.0);
-                                ui.label("Inspired by Vencord (https://github.com/Vendicated/Vencord).");
-                            }
-                        }
-                    });
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    ui.label(
+                        RichText::new(format!("BuffCord v{} | Pure Rust", state.version))
+                            .size(11.0)
+                            .color(theme.text_muted),
+                    );
                 });
             });
         });
 
-    if !keep_open {
-        state.show_settings = false;
+    // Right Settings Content Area
+    egui::CentralPanel::default()
+        .frame(
+            Frame::new()
+                .fill(theme.bg_primary)
+                .inner_margin(Margin::symmetric(32, 22)),
+        )
+        .show(ctx, |ui| {
+            // Top bar with active tab title + official circular ESC close button
+            ui.horizontal_centered(|ui| {
+                let title = match state.settings_tab {
+                    SettingsTab::Plugins => "Plugins",
+                    SettingsTab::GameMode => "Game Mode & RAM Engine",
+                    SettingsTab::Accounts => "Accounts & Multi-Session Vault",
+                    SettingsTab::QuickCss => "QuickCSS Live Theme Engine",
+                    SettingsTab::EditProfile => "My Profile",
+                    SettingsTab::About => "About BuffCord",
+                };
+                ui.label(
+                    RichText::new(title)
+                        .strong()
+                        .size(20.0)
+                        .color(theme.text_header),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (cr, cresp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+                    let cresp = cresp.on_hover_cursor(CursorIcon::PointingHand);
+                    ui.painter().circle_stroke(
+                        cr.center(),
+                        16.0,
+                        Stroke::new(
+                            1.5_f32,
+                            if cresp.hovered() {
+                                theme.text_header
+                            } else {
+                                theme.border_subtle
+                            },
+                        ),
+                    );
+                    if cresp.hovered() {
+                        ui.painter().circle_filled(
+                            cr.center(),
+                            15.0,
+                            theme.bg_modifier_hover,
+                        );
+                    }
+                    paint_icon(
+                        ui.painter(),
+                        cr.shrink(10.0),
+                        VectorIcon::Close,
+                        if cresp.hovered() {
+                            theme.text_header
+                        } else {
+                            theme.text_muted
+                        },
+                    );
+                    if cresp.on_hover_text("Close Settings (ESC)").clicked() {
+                        state.show_settings = false;
+                    }
+                    ui.label(RichText::new("ESC").size(10.5).color(theme.text_muted));
+                });
+            });
+
+            ui.add_space(12.0);
+            hairline_h(ui, theme.border_subtle);
+            ui.add_space(16.0);
+
+            ScrollArea::vertical()
+                .id_salt("bc_settings_body_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_max_width(700.0);
+                    match state.settings_tab {
+                        SettingsTab::Plugins => {
+                            render_settings_plugins(ui, state, config, actions);
+                        }
+                        SettingsTab::GameMode => {
+                            render_settings_game_mode(ui, state, config, actions);
+                        }
+                        SettingsTab::Accounts => {
+                            render_settings_accounts(ui, accounts, actions, &theme, factory_chord);
+                        }
+                        SettingsTab::QuickCss => {
+                            render_settings_quick_css(ui, state, config, actions);
+                        }
+                        SettingsTab::EditProfile => {
+                            render_settings_profile(ui, state, actions);
+                        }
+                        SettingsTab::About => {
+                            render_settings_about(ui, state, actions);
+                        }
+                    }
+                });
+        });
+}
+
+fn settings_section_header(ui: &mut Ui, label: &str, theme: &BuffCordTheme) {
+    ui.label(
+        RichText::new(label)
+            .strong()
+            .size(10.5)
+            .color(theme.text_muted),
+    );
+    ui.add_space(4.0);
+}
+
+fn settings_nav_item(
+    ui: &mut Ui,
+    label: &str,
+    badge: Option<String>,
+    active: bool,
+    theme: &BuffCordTheme,
+    on_click: impl FnOnce(),
+) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    if active || hovered {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(6),
+            if active {
+                theme.bg_modifier_selected
+            } else {
+                theme.bg_modifier_hover
+            },
+        );
+    }
+    ui.painter().text(
+        pos2(rect.min.x + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.5),
+        if active || hovered {
+            theme.text_header
+        } else {
+            theme.text_muted
+        },
+    );
+    if let Some(b) = badge {
+        let br = Rect::from_center_size(pos2(rect.max.x - 22.0, rect.center().y), vec2(34.0, 18.0));
+        ui.painter().rect_filled(
+            br,
+            CornerRadius::same(9),
+            if active {
+                theme.accent
+            } else {
+                Color32::from_rgb(0x28, 0x2A, 0x33)
+            },
+        );
+        ui.painter().text(
+            br.center(),
+            Align2::CENTER_CENTER,
+            b,
+            FontId::proportional(10.5),
+            if active {
+                Color32::WHITE
+            } else {
+                theme.text_muted
+            },
+        );
+    }
+    if resp.clicked() {
+        on_click();
     }
 }
 
-fn settings_toggle_row(
+fn render_settings_plugins(
+    ui: &mut Ui,
+    state: &mut BuffCordUiState,
+    config: &mut BuffCordConfig,
+    actions: &mut Vec<UiAction>,
+) {
+    let theme = state.theme.clone();
+    ui.label(
+        RichText::new("Zero-overhead native Rust plugins — inspired by Vencord, running directly inside BuffCord without JavaScript bloat.")
+            .size(13.0)
+            .color(theme.text_muted),
+    );
+    ui.add_space(12.0);
+
+    // Search bar
+    Frame::new()
+        .fill(theme.bg_tertiary)
+        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let (sr, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+                paint_icon(ui.painter(), sr, VectorIcon::Search, theme.text_muted);
+                ui.add(
+                    TextEdit::singleline(&mut state.plugin_search)
+                        .frame(false)
+                        .desired_width(ui.available_width())
+                        .hint_text(
+                            RichText::new("Search plugins by name or category...")
+                                .size(13.0)
+                                .color(theme.text_muted),
+                        ),
+                );
+            });
+        });
+
+    ui.add_space(14.0);
+    let q = state.plugin_search.trim().to_lowercase();
+
+    for p in BUILTIN_PLUGINS {
+        if !q.is_empty()
+            && !p.name.to_lowercase().contains(&q)
+            && !p.description.to_lowercase().contains(&q)
+            && !p.category.to_lowercase().contains(&q)
+        {
+            continue;
+        }
+        let mut enabled = config.is_plugin_enabled(p.id);
+        Frame::new()
+            .fill(theme.bg_secondary)
+            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    // Left vertical text block (explicitly width-bounded so switch stays right!)
+                    let text_w = (ui.available_width() - 56.0).max(180.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(text_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(p.name)
+                                        .strong()
+                                        .size(14.0)
+                                        .color(theme.text_header),
+                                );
+                                pill_badge(
+                                    ui,
+                                    p.category,
+                                    Color32::from_rgb(0x27, 0x29, 0x33),
+                                    theme.text_muted,
+                                );
+                                if p.vencord_inspired {
+                                    pill_badge(
+                                        ui,
+                                        "VENCORD",
+                                        Color32::from_rgb(0x28, 0x2B, 0x4C),
+                                        theme.mention_fg,
+                                    );
+                                }
+                            });
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(p.description)
+                                    .size(12.5)
+                                    .color(theme.text_muted),
+                            );
+                        },
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if discord_switch(ui, &mut enabled, &theme).changed() {
+                            config.set_plugin_enabled(p.id, enabled);
+                            if p.id == "quick_css" {
+                                state.recompute_theme(config);
+                            }
+                            if p.id == "no_reply_mention" {
+                                state.reply_ping = !enabled;
+                            }
+                            actions.push(UiAction::SaveConfig);
+                        }
+                    });
+                });
+            });
+        ui.add_space(8.0);
+    }
+}
+
+fn render_settings_game_mode(
+    ui: &mut Ui,
+    state: &mut BuffCordUiState,
+    config: &mut BuffCordConfig,
+    actions: &mut Vec<UiAction>,
+) {
+    let theme = state.theme.clone();
+
+    // Live 3-column RAM telemetry hero card
+    Frame::new()
+        .fill(theme.bg_secondary)
+        .corner_radius(CornerRadius::same(10))
+        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.columns(3, |cols| {
+                cols[0].vertical(|ui| {
+                    ui.label(RichText::new("ACTIVE RAM").size(10.5).color(theme.text_muted));
+                    ui.label(
+                        RichText::new(format!("{} MB", state.ram.total_mb))
+                            .strong()
+                            .size(22.0)
+                            .color(theme.green),
+                    );
+                });
+                cols[1].vertical(|ui| {
+                    ui.label(RichText::new("PROCESSES").size(10.5).color(theme.text_muted));
+                    ui.label(
+                        RichText::new(format!("{}", state.ram.process_count.max(1)))
+                            .strong()
+                            .size(22.0)
+                            .color(theme.text_header),
+                    );
+                });
+                cols[2].vertical(|ui| {
+                    ui.label(RichText::new("CALL ENGINE").size(10.5).color(theme.text_muted));
+                    ui.label(
+                        RichText::new(if state.call_window_open {
+                            "Active"
+                        } else {
+                            "0 MB (Idle)"
+                        })
+                        .strong()
+                        .size(18.0)
+                        .color(if state.call_window_open {
+                            theme.accent
+                        } else {
+                            theme.text_muted
+                        }),
+                    );
+                });
+            });
+        });
+
+    ui.add_space(14.0);
+
+    let mut changed = false;
+    changed |= setting_toggle_card(
+        ui,
+        "Auto-Strip when minimized or tabbed out",
+        "Drops the GDI frame surface and image textures after a short delay so BuffCord idles around 5-10 MB while gaming.",
+        &mut config.game_mode.auto_hibernate,
+        &theme,
+    );
+    changed |= setting_toggle_card(
+        ui,
+        "Minimize to System Tray on close",
+        "Clicking the window X button hides BuffCord to the Windows tray and trims RAM while keeping live pings active.",
+        &mut config.game_mode.close_to_tray,
+        &theme,
+    );
+    changed |= setting_toggle_card(
+        ui,
+        "Authentic Discord Ping Sound",
+        "Plays the classic Discord notification ping on mentions and DMs even while stripped in Game Mode.",
+        &mut config.game_mode.play_ping_sound,
+        &theme,
+    );
+    changed |= setting_toggle_card(
+        ui,
+        "Windows Toast Notifications",
+        "Shows native Windows desktop notifications for mentions and direct messages.",
+        &mut config.game_mode.show_toast_notifications,
+        &theme,
+    );
+    changed |= setting_toggle_card(
+        ui,
+        "Alert on @everyone & @here",
+        "Triggers ping sound and toast notifications for server-wide @everyone/@here pings.",
+        &mut config.game_mode.alert_on_everyone,
+        &theme,
+    );
+
+    if changed {
+        actions.push(UiAction::SaveConfig);
+    }
+
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        if primary_button(ui, "Test Ping Sound & Toast", &theme).clicked() {
+            actions.push(UiAction::TestPing);
+        }
+        if secondary_button(ui, "Strip to Game Mode Now", &theme).clicked() {
+            state.show_settings = false;
+            actions.push(UiAction::StripNow);
+        }
+    });
+}
+
+fn setting_toggle_card(
     ui: &mut Ui,
     title: &str,
-    sub: &str,
+    desc: &str,
     value: &mut bool,
     theme: &BuffCordTheme,
 ) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_max_width(480.0);
-            ui.label(RichText::new(title).size(13.5).strong().color(theme.text_header));
-            ui.label(RichText::new(sub).size(12.0).color(theme.text_muted));
+    Frame::new()
+        .fill(theme.bg_secondary)
+        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_centered(|ui| {
+                let w = (ui.available_width() - 56.0).max(160.0);
+                ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .strong()
+                            .size(13.5)
+                            .color(theme.text_header),
+                    );
+                    ui.label(RichText::new(desc).size(12.0).color(theme.text_muted));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if discord_switch(ui, value, theme).changed() {
+                        changed = true;
+                    }
+                });
+            });
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if discord_switch(ui, value, theme).changed() {
-                changed = true;
-            }
-        });
-    });
     ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
     changed
 }
+
+fn render_settings_accounts(
+    ui: &mut Ui,
+    accounts: &AccountStore,
+    actions: &mut Vec<UiAction>,
+    theme: &BuffCordTheme,
+    factory_chord: bool,
+) {
+    ui.label(
+        RichText::new("All account tokens are encrypted with Windows DPAPI (CurrentUser) and stored exclusively on your local PC.")
+            .size(13.0)
+            .color(theme.text_muted),
+    );
+    ui.add_space(14.0);
+
+    for acc in &accounts.accounts {
+        let is_active = accounts.active_profile_id.as_deref() == Some(acc.profile_id.as_str());
+        Frame::new()
+            .fill(theme.bg_secondary)
+            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(
+                1.0_f32,
+                if is_active {
+                    theme.accent
+                } else {
+                    theme.border_subtle
+                },
+            ))
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_centered(|ui| {
+                    let init = acc
+                        .display_name()
+                        .chars()
+                        .next()
+                        .unwrap_or('A')
+                        .to_uppercase()
+                        .to_string();
+                    let _ = paint_avatar(
+                        ui,
+                        36.0,
+                        None,
+                        &acc.profile_id,
+                        &init,
+                        None,
+                        theme,
+                    );
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(acc.display_name())
+                                    .strong()
+                                    .size(14.0)
+                                    .color(theme.text_header),
+                            );
+                            if is_active {
+                                pill_badge(ui, "ACTIVE", theme.green, Color32::WHITE);
+                            }
+                        });
+                        if !acc.username.is_empty() {
+                            ui.label(
+                                RichText::new(format!("@{}", acc.username))
+                                    .size(12.0)
+                                    .color(theme.text_muted),
+                            );
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if danger_button(ui, "Remove", theme).clicked() {
+                            actions.push(UiAction::RemoveAccount(acc.profile_id.clone()));
+                        }
+                        if !is_active && secondary_button(ui, "Switch", theme).clicked() {
+                            actions.push(UiAction::SwitchAccount(acc.profile_id.clone()));
+                        }
+                    });
+                });
+            });
+        ui.add_space(8.0);
+    }
+
+    ui.add_space(8.0);
+    if factory_chord {
+        if danger_button(ui, "Factory Reset BuffCord (Wipe All Local Data)", theme).clicked() {
+            actions.push(UiAction::FactoryReset);
+        }
+    } else if primary_button(ui, "Add Another Discord Account", theme).clicked() {
+        actions.push(UiAction::StartAddAccount);
+    }
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new("Tip: Hold Ctrl + Shift + Alt to transform the Add Account button into a full Factory Reset.")
+            .size(11.5)
+            .color(theme.text_muted),
+    );
+}
+
+fn render_settings_quick_css(
+    ui: &mut Ui,
+    state: &mut BuffCordUiState,
+    config: &mut BuffCordConfig,
+    actions: &mut Vec<UiAction>,
+) {
+    let theme = state.theme.clone();
+    ui.label(
+        RichText::new("Customize BuffCord live with standard Discord/Vencord CSS variables (:root { --background-primary: ... }).")
+            .size(13.0)
+            .color(theme.text_muted),
+    );
+    ui.add_space(10.0);
+
+    ui.horizontal(|ui| {
+        if secondary_button(ui, "Discord Refresh (Default)", &theme).clicked() {
+            state.quick_css_draft.clear();
+            config.quick_css.clear();
+            state.recompute_theme(config);
+            actions.push(UiAction::SaveConfig);
+        }
+        if secondary_button(ui, "Midnight Obsidian", &theme).clicked() {
+            state.quick_css_draft = PRESET_MIDNIGHT_CSS.to_string();
+            config.quick_css = state.quick_css_draft.clone();
+            config.set_plugin_enabled("quick_css", true);
+            state.recompute_theme(config);
+            actions.push(UiAction::SaveConfig);
+        }
+        if secondary_button(ui, "Pure OLED Black", &theme).clicked() {
+            state.quick_css_draft = PRESET_OLED_BLACK_CSS.to_string();
+            config.quick_css = state.quick_css_draft.clone();
+            config.set_plugin_enabled("quick_css", true);
+            state.recompute_theme(config);
+            actions.push(UiAction::SaveConfig);
+        }
+    });
+
+    ui.add_space(12.0);
+    Frame::new()
+        .fill(theme.bg_tertiary)
+        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.add(
+                TextEdit::multiline(&mut state.quick_css_draft)
+                    .code_editor()
+                    .frame(false)
+                    .desired_rows(14)
+                    .desired_width(ui.available_width()),
+            );
+        });
+
+    ui.add_space(12.0);
+    if primary_button(ui, "Apply & Save QuickCSS", &theme).clicked() {
+        config.quick_css = state.quick_css_draft.clone();
+        config.set_plugin_enabled("quick_css", true);
+        state.recompute_theme(config);
+        actions.push(UiAction::SaveConfig);
+        state.notify_banner("QuickCSS applied!");
+    }
+}
+
+fn render_settings_profile(
+    ui: &mut Ui,
+    state: &mut BuffCordUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let theme = state.theme.clone();
+    ui.label(
+        RichText::new("Update your Discord Display Name, Pronouns, and About Me directly from BuffCord.")
+            .size(13.0)
+            .color(theme.text_muted),
+    );
+    ui.add_space(14.0);
+
+    Frame::new()
+        .fill(theme.bg_secondary)
+        .corner_radius(CornerRadius::same(10))
+        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                labeled_dark_input(ui, "DISPLAY NAME", &mut state.edit_display_name, false, &theme);
+                ui.add_space(12.0);
+                labeled_dark_input(ui, "PRONOUNS", &mut state.edit_pronouns, false, &theme);
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("ABOUT ME")
+                        .strong()
+                        .size(11.0)
+                        .color(theme.text_muted),
+                );
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(theme.bg_tertiary)
+                    .corner_radius(CornerRadius::same(6))
+                    .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.add(
+                            TextEdit::multiline(&mut state.edit_bio)
+                                .frame(false)
+                                .desired_rows(4)
+                                .desired_width(ui.available_width()),
+                        );
+                    });
+
+                ui.add_space(16.0);
+                ui.horizontal_centered(|ui| {
+                    if primary_button(ui, "Save Profile Changes", &theme).clicked() {
+                        state.edit_profile_status = Some("Saving...".to_string());
+                        actions.push(UiAction::SaveOwnProfile {
+                            global_name: state.edit_display_name.clone(),
+                            bio: state.edit_bio.clone(),
+                            pronouns: state.edit_pronouns.clone(),
+                        });
+                    }
+                    if let Some(st) = &state.edit_profile_status {
+                        ui.label(RichText::new(st).size(12.5).color(theme.text_normal));
+                    }
+                });
+            });
+        });
+}
+
+fn render_settings_about(ui: &mut Ui, state: &BuffCordUiState, actions: &mut Vec<UiAction>) {
+    let theme = state.theme.clone();
+    Frame::new()
+        .fill(theme.bg_secondary)
+        .corner_radius(CornerRadius::same(10))
+        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+        .inner_margin(Margin::same(20))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(format!("BuffCord v{}", state.version))
+                        .strong()
+                        .size(18.0)
+                        .color(theme.text_header),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Ultra-lightweight pure-Rust Windows Discord client engineered by Buffer.")
+                        .size(13.0)
+                        .color(theme.text_muted),
+                );
+                ui.add_space(14.0);
+                hairline_h(ui, theme.border_subtle);
+                ui.add_space(12.0);
+                for line in [
+                    "Renderer: 100% Native Rust egui + Win32 GDI DIBSection (zero GPU driver RAM bloat)",
+                    "Memory Footprint: ~17-22 MB active, ~5-10 MB in stripped Game Mode",
+                    "Networking: Native Rust Discord Gateway v9 (zlib-stream) + REST v9 over rustls",
+                    "Security: Windows DPAPI encrypted local multi-account token vault",
+                    "Calls: Zero-idle on-demand WebView2 voice/video/screen-share popup (destroyed on exit)",
+                    "Factory Reset: Hold Ctrl + Shift + Alt and click Add Account anywhere in BuffCord",
+                ] {
+                    ui.label(RichText::new(line).size(12.5).color(theme.text_normal));
+                    ui.add_space(3.0);
+                }
+                ui.add_space(14.0);
+                if secondary_button(ui, "Open BuffCord on GitHub", &theme).clicked() {
+                    actions.push(UiAction::OpenUrl(
+                        "https://github.com/bufferclick/BuffCord".to_string(),
+                    ));
+                }
+            });
+        });
+}
+
+// ============================================================================
+// 8. TWO-COLUMN MODERN DISCORD LOGIN SCREEN
+// ============================================================================
 
 fn render_login_screen(
     ctx: &egui::Context,
     state: &mut BuffCordUiState,
     accounts: &AccountStore,
     actions: &mut Vec<UiAction>,
+    factory_chord: bool,
 ) {
     let theme = state.theme.clone();
+
     egui::CentralPanel::default()
-        .frame(Frame::NONE.fill(theme.bg_tertiary))
+        .frame(Frame::new().fill(theme.bg_tertiary))
         .show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(36.0);
-                Frame::NONE
-                    .fill(theme.bg_primary)
+            ui.centered_and_justified(|ui| {
+                Frame::new()
+                    .fill(Color32::from_rgb(0x1E, 0x1F, 0x25))
+                    .corner_radius(CornerRadius::same(12))
                     .stroke(Stroke::new(1.0_f32, theme.border_subtle))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(26))
+                    .inner_margin(Margin::same(32))
                     .show(ui, |ui| {
-                        ui.set_width(520.0);
+                        ui.set_max_width(760.0);
 
-                        // Header
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-                            ui.painter()
-                                .rect_filled(r, CornerRadius::same(8), theme.accent);
-                            paint_icon(ui.painter(), r.shrink(7.0), VectorIcon::Lightning, Color32::WHITE);
-                            ui.add_space(8.0);
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new("BuffCord")
-                                        .size(20.0)
-                                        .strong()
-                                        .color(theme.text_header),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Pure-Rust Discord Client v{} by Buffer  ({} MB RAM)",
-                                        state.version, state.ram.total_mb
-                                    ))
-                                    .size(12.0)
-                                    .color(theme.text_muted),
-                                );
-                            });
-
-                            if !accounts.public_list().is_empty() && state.self_user.is_some() {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button("Back to Chat").clicked() {
-                                        state.show_login = false;
-                                    }
-                                });
-                            }
-                        });
-
-                        // Existing saved accounts (if any)
-                        let saved = accounts.public_list();
-                        if !saved.is_empty() {
-                            ui.add_space(12.0);
-                            ui.label(
-                                RichText::new("SAVED ACCOUNTS")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(theme.text_muted),
-                            );
-                            ui.add_space(4.0);
-                            for acc in saved {
-                                Frame::NONE
-                                    .fill(theme.bg_secondary)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(10, 7))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} (@{})",
-                                                    acc.display_name, acc.username
-                                                ))
-                                                .size(13.5)
-                                                .color(theme.text_header),
-                                            );
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new("Open").color(Color32::WHITE),
-                                                        )
-                                                        .fill(theme.accent),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    actions.push(UiAction::SwitchAccount(
-                                                        acc.profile_id.clone(),
-                                                    ));
-                                                }
-                                            });
-                                        });
-                                    });
-                                ui.add_space(4.0);
-                            }
-                        }
-
-                        ui.add_space(14.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-
-                        // Login method tabs
-                        ui.horizontal(|ui| {
-                            for (tab, label) in [
-                                (LoginTab::QrCode, "QR Code (Instant)"),
-                                (LoginTab::EmailPassword, "Email & Password"),
-                                (LoginTab::Token, "Token"),
-                            ] {
-                                if ui
-                                    .selectable_label(
-                                        state.login_tab == tab,
-                                        RichText::new(label).size(13.5),
-                                    )
-                                    .clicked()
-                                {
-                                    state.login_tab = tab;
-                                    state.login_error = None;
-                                    if tab == LoginTab::QrCode && state.qr_matrix.is_none() {
-                                        actions.push(UiAction::RefreshQrLogin);
-                                    }
-                                }
-                            }
-                        });
-
-                        ui.add_space(14.0);
-
-                        match state.login_tab {
-                            LoginTab::QrCode => {
-                                ui.vertical_centered(|ui| {
-                                    if let Some(qr) = &state.qr_matrix {
-                                        let quiet = 2usize;
-                                        let modules = qr.width + quiet * 2;
-                                        let cell = (188.0 / modules as f32).floor().max(3.0);
-                                        let side = cell * modules as f32;
-                                        let (rect, _) =
-                                            ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                        ui.horizontal_top(|ui| {
+                            // LEFT COLUMN: Email / Password / 2FA / Token Login (410px)
+                            ui.allocate_ui_with_layout(
+                                vec2(410.0, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.horizontal_centered(|ui| {
+                                        let (ir, _) = ui.allocate_exact_size(
+                                            vec2(26.0, 26.0),
+                                            Sense::hover(),
+                                        );
                                         ui.painter().rect_filled(
-                                            rect,
-                                            CornerRadius::same(8),
+                                            ir,
+                                            CornerRadius::same(7),
+                                            theme.accent,
+                                        );
+                                        paint_icon(
+                                            ui.painter(),
+                                            ir.shrink(6.0),
+                                            VectorIcon::Lightning,
                                             Color32::WHITE,
                                         );
-                                        for y in 0..qr.width {
-                                            for x in 0..qr.width {
-                                                if qr.dark_modules[y * qr.width + x] {
-                                                    let cell_rect = egui::Rect::from_min_size(
-                                                        pos2(
-                                                            rect.min.x + (x + quiet) as f32 * cell,
-                                                            rect.min.y + (y + quiet) as f32 * cell,
-                                                        ),
-                                                        vec2(cell, cell),
-                                                    );
-                                                    ui.painter().rect_filled(
-                                                        cell_rect,
-                                                        CornerRadius::ZERO,
-                                                        Color32::BLACK,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        ui.add_space(8.0);
                                         ui.label(
-                                            RichText::new(
-                                                "Scan with the Discord mobile app to log in instantly (zero browser, zero captcha).",
-                                            )
-                                            .size(12.5)
-                                            .color(theme.text_muted),
+                                            RichText::new("BuffCord")
+                                                .strong()
+                                                .size(16.0)
+                                                .color(theme.text_header),
                                         );
-                                    } else {
-                                        ui.label(
-                                            RichText::new(&state.qr_status)
-                                                .size(13.0)
-                                                .color(theme.text_muted),
-                                        );
-                                    }
-                                    ui.add_space(8.0);
-                                    ui.horizontal(|ui| {
-                                        if ui.button("Refresh QR Code").clicked() {
-                                            actions.push(UiAction::RefreshQrLogin);
-                                        }
-                                        if ui.button("Use Browser Login Popup").clicked() {
-                                            actions.push(UiAction::OpenCaptchaLoginWindow);
-                                        }
                                     });
-                                });
-                            }
-                            LoginTab::EmailPassword => {
-                                if let Some(ticket) = state.login_mfa_ticket.clone() {
+
+                                    ui.add_space(10.0);
                                     ui.label(
-                                        RichText::new("Two-Factor Authentication Code")
-                                            .size(13.5)
+                                        RichText::new("Welcome back!")
                                             .strong()
+                                            .size(22.0)
                                             .color(theme.text_header),
                                     );
-                                    ui.add_sized(
-                                        vec2(320.0, 30.0),
-                                        TextEdit::singleline(&mut state.login_mfa_code)
-                                            .hint_text("6-digit authenticator code"),
+                                    ui.label(
+                                        RichText::new("Sign in with Discord — zero Electron, ~18 MB RAM.")
+                                            .size(13.0)
+                                            .color(theme.text_muted),
                                     );
-                                    ui.add_space(8.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Verify 2FA").color(Color32::WHITE),
-                                            )
-                                            .fill(theme.accent),
-                                        )
-                                        .clicked()
-                                    {
-                                        state.login_busy = true;
-                                        actions.push(UiAction::SubmitMfaCode {
-                                            ticket,
-                                            code: state.login_mfa_code.clone(),
-                                        });
-                                    }
-                                } else {
-                                    ui.label("Email or Phone Number");
-                                    ui.add_sized(
-                                        vec2(460.0, 30.0),
-                                        TextEdit::singleline(&mut state.login_email),
-                                    );
-                                    ui.add_space(8.0);
-                                    ui.label("Password");
-                                    let pw_resp = ui.add_sized(
-                                        vec2(460.0, 30.0),
-                                        TextEdit::singleline(&mut state.login_password)
-                                            .password(true),
-                                    );
-                                    ui.add_space(10.0);
-                                    let enter = pw_resp.lost_focus()
-                                        && ui.input(|i| i.key_pressed(Key::Enter));
+
+                                    ui.add_space(16.0);
+                                    // Clean segmented mode toggle
                                     ui.horizontal(|ui| {
-                                        if (ui
-                                            .add_enabled(
-                                                !state.login_busy,
-                                                egui::Button::new(
-                                                    RichText::new("Log In").color(Color32::WHITE),
-                                                )
-                                                .fill(theme.accent),
+                                        for (tab, lbl) in [
+                                            (LoginTab::EmailPassword, "Email & Password"),
+                                            (LoginTab::Token, "Token"),
+                                        ] {
+                                            let active = state.login_tab == tab
+                                                || (state.login_tab == LoginTab::QrCode
+                                                    && tab == LoginTab::EmailPassword);
+                                            if styled_button_sized(
+                                                ui,
+                                                lbl,
+                                                vec2(128.0, 28.0),
+                                                if active {
+                                                    theme.bg_modifier_selected
+                                                } else {
+                                                    theme.bg_tertiary
+                                                },
+                                                theme.bg_modifier_hover,
+                                                if active {
+                                                    theme.text_header
+                                                } else {
+                                                    theme.text_muted
+                                                },
+                                                Some(theme.border_subtle),
+                                                12.0,
                                             )
                                             .clicked()
-                                            || enter)
-                                            && !state.login_email.trim().is_empty()
+                                            {
+                                                state.login_tab = tab;
+                                            }
+                                        }
+                                    });
+
+                                    ui.add_space(14.0);
+
+                                    if state.login_tab == LoginTab::Token {
+                                        labeled_dark_input(
+                                            ui,
+                                            "DISCORD TOKEN",
+                                            &mut state.login_token_input,
+                                            true,
+                                            &theme,
+                                        );
+                                        ui.add_space(14.0);
+                                        if primary_button_wide(
+                                            ui,
+                                            if state.login_busy {
+                                                "Verifying..."
+                                            } else {
+                                                "Sign In with Token"
+                                            },
+                                            410.0,
+                                            &theme,
+                                        )
+                                        .clicked()
+                                            && !state.login_busy
+                                        {
+                                            let tok = state.login_token_input.trim().to_string();
+                                            if !tok.is_empty() {
+                                                state.login_busy = true;
+                                                state.login_error = None;
+                                                actions.push(UiAction::SubmitTokenLogin(tok));
+                                            }
+                                        }
+                                    } else if let Some(ticket) = state.login_mfa_ticket.clone() {
+                                        labeled_dark_input(
+                                            ui,
+                                            "6-DIGIT 2FA AUTHENTICATOR CODE",
+                                            &mut state.login_mfa_code,
+                                            false,
+                                            &theme,
+                                        );
+                                        ui.add_space(14.0);
+                                        if primary_button_wide(ui, "Verify 2FA Code", 410.0, &theme)
+                                            .clicked()
+                                            && !state.login_busy
+                                        {
+                                            state.login_busy = true;
+                                            actions.push(UiAction::SubmitMfaCode {
+                                                ticket,
+                                                code: state.login_mfa_code.trim().to_string(),
+                                            });
+                                        }
+                                    } else {
+                                        labeled_dark_input(
+                                            ui,
+                                            "EMAIL OR PHONE NUMBER",
+                                            &mut state.login_email,
+                                            false,
+                                            &theme,
+                                        );
+                                        ui.add_space(12.0);
+                                        labeled_dark_input(
+                                            ui,
+                                            "PASSWORD",
+                                            &mut state.login_password,
+                                            true,
+                                            &theme,
+                                        );
+                                        ui.add_space(16.0);
+                                        if primary_button_wide(
+                                            ui,
+                                            if state.login_busy {
+                                                "Logging in..."
+                                            } else {
+                                                "Log In"
+                                            },
+                                            410.0,
+                                            &theme,
+                                        )
+                                        .clicked()
+                                            && !state.login_busy
                                         {
                                             state.login_busy = true;
                                             state.login_error = None;
@@ -3710,74 +4240,819 @@ fn render_login_screen(
                                                 password: state.login_password.clone(),
                                             });
                                         }
+
                                         if state.login_needs_captcha {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(
-                                                            "Complete Captcha in Popup",
-                                                        )
-                                                        .color(Color32::WHITE),
-                                                    )
-                                                    .fill(theme.green),
-                                                )
-                                                .clicked()
+                                            ui.add_space(8.0);
+                                            if secondary_button(
+                                                ui,
+                                                "Complete Captcha in Popup Window",
+                                                &theme,
+                                            )
+                                            .clicked()
                                             {
                                                 actions.push(UiAction::OpenCaptchaLoginWindow);
                                             }
-                                        } else if ui.button("Browser Captcha Login").clicked() {
-                                            actions.push(UiAction::OpenCaptchaLoginWindow);
                                         }
-                                    });
-                                }
-                            }
-                            LoginTab::Token => {
-                                ui.label("Discord Session Token (encrypted locally via Windows DPAPI)");
-                                ui.add_sized(
-                                    vec2(460.0, 30.0),
-                                    TextEdit::singleline(&mut state.login_token_input)
-                                        .password(true)
-                                        .hint_text("Paste token here"),
-                                );
-                                ui.add_space(10.0);
-                                if ui
-                                    .add_enabled(
-                                        !state.login_busy,
-                                        egui::Button::new(
-                                            RichText::new("Log In with Token")
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(theme.accent),
-                                    )
-                                    .clicked()
-                                    && !state.login_token_input.trim().is_empty()
-                                {
-                                    state.login_busy = true;
-                                    state.login_error = None;
-                                    actions.push(UiAction::SubmitTokenLogin(
-                                        state.login_token_input.trim().trim_matches('"').to_string(),
-                                    ));
-                                }
-                            }
-                        }
+                                    }
 
-                        if let Some(st) = &state.login_status {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(st).size(12.5).color(theme.green));
-                        }
-                        if let Some(err) = &state.login_error {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(err).size(12.5).color(theme.red));
-                        }
+                                    if let Some(st) = &state.login_status {
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new(st)
+                                                .size(12.0)
+                                                .color(Color32::from_rgb(0x57, 0xF2, 0x87)),
+                                        );
+                                    }
+                                    if let Some(err) = &state.login_error {
+                                        ui.add_space(8.0);
+                                        ui.label(RichText::new(err).size(12.0).color(theme.red));
+                                    }
+
+                                    // Existing saved accounts quick-return bar
+                                    if !accounts.accounts.is_empty() {
+                                        ui.add_space(14.0);
+                                        hairline_h(ui, theme.border_subtle);
+                                        ui.add_space(10.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new("Saved accounts:")
+                                                    .size(12.0)
+                                                    .color(theme.text_muted),
+                                            );
+                                            for acc in &accounts.accounts {
+                                                let dname = acc.display_name();
+                                                if secondary_button(ui, &dname, &theme).clicked() {
+                                                    actions.push(UiAction::SwitchAccount(
+                                                        acc.profile_id.clone(),
+                                                    ));
+                                                }
+                                            }
+                                        });
+                                    }
+
+                                    if factory_chord {
+                                        ui.add_space(12.0);
+                                        if danger_button(
+                                            ui,
+                                            "Factory Reset BuffCord (Wipe All Local Data)",
+                                            &theme,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(UiAction::FactoryReset);
+                                        }
+                                    }
+                                },
+                            );
+
+                            ui.add_space(24.0);
+
+                            // RIGHT COLUMN: Official Discord QR Code Remote Auth (256px)
+                            ui.allocate_ui_with_layout(
+                                vec2(256.0, 0.0),
+                                Layout::top_down(Align::Center),
+                                |ui| {
+                                    ui.add_space(8.0);
+                                    if let Some(qr) = &state.qr_matrix {
+                                        let qr_px = 176.0;
+                                        Frame::new()
+                                            .fill(Color32::WHITE)
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::same(10))
+                                            .show(ui, |ui| {
+                                                let (rect, _) = ui.allocate_exact_size(
+                                                    vec2(qr_px, qr_px),
+                                                    Sense::hover(),
+                                                );
+                                                let cell = qr_px / qr.width.max(1) as f32;
+                                                let p = ui.painter();
+                                                for y in 0..qr.width {
+                                                    for x in 0..qr.width {
+                                                        if qr.dark_modules[y * qr.width + x] {
+                                                            p.rect_filled(
+                                                                Rect::from_min_size(
+                                                                    pos2(
+                                                                        rect.min.x + x as f32 * cell,
+                                                                        rect.min.y + y as f32 * cell,
+                                                                    ),
+                                                                    vec2(cell + 0.3, cell + 0.3),
+                                                                ),
+                                                                CornerRadius::ZERO,
+                                                                Color32::BLACK,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                    } else {
+                                        Frame::new()
+                                            .fill(theme.bg_tertiary)
+                                            .corner_radius(CornerRadius::same(10))
+                                            .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                                            .show(ui, |ui| {
+                                                let (r, _) = ui.allocate_exact_size(
+                                                    vec2(196.0, 196.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().text(
+                                                    r.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    "Generating QR...",
+                                                    FontId::proportional(13.0),
+                                                    theme.text_muted,
+                                                );
+                                            });
+                                    }
+
+                                    ui.add_space(14.0);
+                                    ui.label(
+                                        RichText::new("Log in with QR Code")
+                                            .strong()
+                                            .size(16.0)
+                                            .color(theme.text_header),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(&state.qr_status)
+                                            .size(12.0)
+                                            .color(theme.text_muted),
+                                    );
+                                    ui.add_space(10.0);
+                                    if secondary_button(ui, "Refresh QR Code", &theme).clicked() {
+                                        actions.push(UiAction::RefreshQrLogin);
+                                    }
+                                },
+                            );
+                        });
                     });
             });
         });
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        format!("{}...", s.chars().take(max_chars.saturating_sub(3)).collect::<String>())
-    }
+fn labeled_dark_input(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut String,
+    password: bool,
+    theme: &BuffCordTheme,
+) {
+    ui.label(
+        RichText::new(label)
+            .strong()
+            .size(11.0)
+            .color(theme.text_muted),
+    );
+    ui.add_space(4.0);
+    Frame::new()
+        .fill(theme.bg_tertiary)
+        .corner_radius(CornerRadius::same(6))
+        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+        .inner_margin(Margin::symmetric(10, 9))
+        .show(ui, |ui| {
+            ui.add(
+                TextEdit::singleline(value)
+                    .password(password)
+                    .frame(false)
+                    .font(FontId::proportional(14.0))
+                    .desired_width(ui.available_width()),
+            );
+        });
+}
+
+// ============================================================================
+// 9. FLOATING POPOUTS & DIMMED-BACKDROP NATIVE PROFILE CARD
+// ============================================================================
+
+fn render_account_switcher_popout(
+    ctx: &egui::Context,
+    state: &mut BuffCordUiState,
+    accounts: &AccountStore,
+    actions: &mut Vec<UiAction>,
+    factory_chord: bool,
+) {
+    let theme = state.theme.clone();
+    let screen = ctx.screen_rect();
+    Area::new(Id::new("bc_account_popout"))
+        .order(Order::Foreground)
+        .fixed_pos(pos2(76.0, (screen.max.y - 290.0).max(48.0)))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(theme.bg_floating)
+                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(236.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.label(
+                                RichText::new("SWITCH ACCOUNTS")
+                                    .strong()
+                                    .size(11.0)
+                                    .color(theme.text_muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(
+                                    ui,
+                                    VectorIcon::Close,
+                                    20.0,
+                                    false,
+                                    "Close",
+                                    &theme,
+                                )
+                                .clicked()
+                                {
+                                    state.show_account_menu = false;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        for acc in &accounts.accounts {
+                            let active = accounts.active_profile_id.as_deref()
+                                == Some(acc.profile_id.as_str());
+                            let label = if active {
+                                format!("{} (Active)", acc.display_name())
+                            } else {
+                                acc.display_name()
+                            };
+                            if styled_button_sized(
+                                ui,
+                                &label,
+                                vec2(236.0, 32.0),
+                                if active {
+                                    theme.bg_modifier_selected
+                                } else {
+                                    Color32::TRANSPARENT
+                                },
+                                theme.bg_modifier_hover,
+                                if active {
+                                    theme.text_header
+                                } else {
+                                    theme.text_normal
+                                },
+                                None,
+                                13.0,
+                            )
+                            .clicked()
+                            {
+                                state.show_account_menu = false;
+                                if !active {
+                                    actions.push(UiAction::SwitchAccount(acc.profile_id.clone()));
+                                }
+                            }
+                        }
+                        ui.add_space(6.0);
+                        hairline_h(ui, theme.border_subtle);
+                        ui.add_space(8.0);
+                        if factory_chord {
+                            if danger_button(ui, "Factory Reset BuffCord", &theme).clicked() {
+                                state.show_account_menu = false;
+                                actions.push(UiAction::FactoryReset);
+                            }
+                        } else if primary_button_wide(ui, "Add Account", 236.0, &theme).clicked() {
+                            state.show_account_menu = false;
+                            actions.push(UiAction::StartAddAccount);
+                        }
+                    });
+                });
+        });
+}
+
+fn render_status_popout(
+    ctx: &egui::Context,
+    state: &mut BuffCordUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let theme = state.theme.clone();
+    let screen = ctx.screen_rect();
+    Area::new(Id::new("bc_status_popout"))
+        .order(Order::Foreground)
+        .fixed_pos(pos2(76.0, (screen.max.y - 240.0).max(48.0)))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(theme.bg_floating)
+                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(196.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("SET STATUS")
+                                .strong()
+                                .size(10.5)
+                                .color(theme.text_muted),
+                        );
+                        ui.add_space(6.0);
+                        for (st, label) in [
+                            (PresenceStatus::Online, "Online"),
+                            (PresenceStatus::Idle, "Idle"),
+                            (PresenceStatus::Dnd, "Do Not Disturb"),
+                            (PresenceStatus::Offline, "Invisible"),
+                        ] {
+                            let active = state.self_status == st;
+                            let (r, resp) =
+                                ui.allocate_exact_size(vec2(196.0, 30.0), Sense::click());
+                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                            if active || resp.hovered() {
+                                ui.painter().rect_filled(
+                                    r,
+                                    CornerRadius::same(6),
+                                    if active {
+                                        theme.bg_modifier_selected
+                                    } else {
+                                        theme.bg_modifier_hover
+                                    },
+                                );
+                            }
+                            ui.painter().circle_filled(
+                                pos2(r.min.x + 14.0, r.center().y),
+                                4.5,
+                                status_color(st, &theme),
+                            );
+                            ui.painter().text(
+                                pos2(r.min.x + 28.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(13.0),
+                                theme.text_header,
+                            );
+                            if resp.clicked() {
+                                state.self_status = st;
+                                state.show_status_menu = false;
+                                actions.push(UiAction::SetPresence(st));
+                            }
+                        }
+                    });
+                });
+        });
+}
+
+fn render_pins_popout(ctx: &egui::Context, state: &mut BuffCordUiState) {
+    let theme = state.theme.clone();
+    let screen = ctx.screen_rect();
+    Area::new(Id::new("bc_pins_popout"))
+        .order(Order::Foreground)
+        .fixed_pos(pos2((screen.max.x - 410.0).max(80.0), 86.0))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(theme.bg_floating)
+                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(380.0);
+                    ui.set_max_height(460.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.label(
+                                RichText::new("Pinned Messages")
+                                    .strong()
+                                    .size(14.5)
+                                    .color(theme.text_header),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(
+                                    ui,
+                                    VectorIcon::Close,
+                                    22.0,
+                                    false,
+                                    "Close",
+                                    &theme,
+                                )
+                                .clicked()
+                                {
+                                    state.show_pins = false;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        hairline_h(ui, theme.border_subtle);
+                        ui.add_space(8.0);
+                        if state.pins_loading {
+                            ui.label(RichText::new("Loading pins...").color(theme.text_muted));
+                        } else if state.pins_messages.is_empty() {
+                            ui.label(
+                                RichText::new("No pinned messages in this channel.")
+                                    .color(theme.text_muted),
+                            );
+                        } else {
+                            ScrollArea::vertical()
+                                .max_height(380.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for m in &state.pins_messages {
+                                        Frame::new()
+                                            .fill(theme.bg_secondary)
+                                            .corner_radius(CornerRadius::same(8))
+                                            .inner_margin(Margin::same(10))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.vertical(|ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(m.author.display_name())
+                                                                .strong()
+                                                                .size(12.5)
+                                                                .color(theme.text_header),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(format_message_timestamp(
+                                                                &m.timestamp,
+                                                            ))
+                                                            .size(10.5)
+                                                            .color(theme.text_muted),
+                                                        );
+                                                    });
+                                                    ui.label(
+                                                        RichText::new(&m.content)
+                                                            .size(12.5)
+                                                            .color(theme.text_normal),
+                                                    );
+                                                });
+                                            });
+                                        ui.add_space(6.0);
+                                    }
+                                });
+                        }
+                    });
+                });
+        });
+}
+
+fn render_search_popout(ctx: &egui::Context, state: &mut BuffCordUiState) {
+    let theme = state.theme.clone();
+    let screen = ctx.screen_rect();
+    Area::new(Id::new("bc_search_popout"))
+        .order(Order::Foreground)
+        .fixed_pos(pos2((screen.max.x - 420.0).max(80.0), 86.0))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(theme.bg_floating)
+                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(390.0);
+                    ui.set_max_height(460.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.label(
+                                RichText::new(format!("Search: \"{}\"", state.search_query))
+                                    .strong()
+                                    .size(14.0)
+                                    .color(theme.text_header),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(
+                                    ui,
+                                    VectorIcon::Close,
+                                    22.0,
+                                    false,
+                                    "Close",
+                                    &theme,
+                                )
+                                .clicked()
+                                {
+                                    state.show_search_results = false;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        hairline_h(ui, theme.border_subtle);
+                        ui.add_space(8.0);
+                        if state.search_loading {
+                            ui.label(RichText::new("Searching...").color(theme.text_muted));
+                        } else if state.search_results.is_empty() {
+                            ui.label(
+                                RichText::new("No matching messages found.")
+                                    .color(theme.text_muted),
+                            );
+                        } else {
+                            ScrollArea::vertical()
+                                .max_height(380.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for m in &state.search_results {
+                                        Frame::new()
+                                            .fill(theme.bg_secondary)
+                                            .corner_radius(CornerRadius::same(8))
+                                            .inner_margin(Margin::same(10))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        RichText::new(m.author.display_name())
+                                                            .strong()
+                                                            .size(12.5)
+                                                            .color(theme.text_header),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(&m.content)
+                                                            .size(12.5)
+                                                            .color(theme.text_normal),
+                                                    );
+                                                });
+                                            });
+                                        ui.add_space(6.0);
+                                    }
+                                });
+                        }
+                    });
+                });
+        });
+}
+
+fn render_profile_card_overlay<F>(
+    ctx: &egui::Context,
+    state: &mut BuffCordUiState,
+    images: &mut ImageCache,
+    rt: &tokio::runtime::Handle,
+    on_image: &F,
+    actions: &mut Vec<UiAction>,
+) where
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
+{
+    let theme = state.theme.clone();
+    let Some(prof) = state.active_profile.clone() else {
+        return;
+    };
+    let screen = ctx.screen_rect();
+
+    // Full-screen dimmed backdrop (click outside card to dismiss cleanly)
+    Area::new(Id::new("bc_profile_backdrop"))
+        .order(Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(140));
+            if resp.clicked() {
+                state.active_profile = None;
+            }
+        });
+
+    let card_w = 348.0;
+    let card_pos = pos2(
+        (screen.center().x - card_w * 0.5).max(20.0),
+        (screen.center().y - 230.0).max(44.0),
+    );
+    let pres = state.presences.get(&prof.user.id).cloned();
+    let st = pres
+        .as_ref()
+        .map(|p| p.status)
+        .unwrap_or(PresenceStatus::Offline);
+    let banner_col = prof
+        .accent_color
+        .map(rgb_from_u32)
+        .unwrap_or_else(|| fallback_avatar_color(&prof.user.id));
+
+    Area::new(Id::new("bc_profile_card"))
+        .order(Order::Foreground)
+        .fixed_pos(card_pos)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(Color32::from_rgb(0x18, 0x19, 0x1E))
+                .corner_radius(CornerRadius::same(12))
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                .show(ui, |ui| {
+                    ui.set_width(card_w);
+                    ui.vertical(|ui| {
+                        // Top 96px banner
+                        let (banner_r, _) =
+                            ui.allocate_exact_size(vec2(card_w, 96.0), Sense::hover());
+                        if let Some(b_hash) = &prof.banner {
+                            let ext = if b_hash.starts_with("a_") { "gif" } else { "png" };
+                            let url = format!(
+                                "https://cdn.discordapp.com/banners/{}/{b_hash}.{ext}?size=512",
+                                prof.user.id
+                            );
+                            if let Some(tex) = images
+                                .get_or_request(&url, ImageKind::Banner, rt, on_image.clone())
+                                .cloned()
+                            {
+                                ui.painter().image(
+                                    tex.id(),
+                                    banner_r,
+                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                ui.painter().rect_filled(
+                                    banner_r,
+                                    CornerRadius {
+                                        nw: 12,
+                                        ne: 12,
+                                        sw: 0,
+                                        se: 0,
+                                    },
+                                    banner_col,
+                                );
+                            }
+                        } else {
+                            ui.painter().rect_filled(
+                                banner_r,
+                                CornerRadius {
+                                    nw: 12,
+                                    ne: 12,
+                                    sw: 0,
+                                    se: 0,
+                                },
+                                banner_col,
+                            );
+                        }
+
+                        // Close button top-right of banner
+                        let close_r = Rect::from_min_size(
+                            pos2(banner_r.max.x - 34.0, banner_r.min.y + 10.0),
+                            vec2(24.0, 24.0),
+                        );
+                        let cresp = ui
+                            .interact(close_r, Id::new("bc_prof_close"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        ui.painter().circle_filled(
+                            close_r.center(),
+                            12.0,
+                            Color32::from_black_alpha(140),
+                        );
+                        paint_icon(
+                            ui.painter(),
+                            close_r.shrink(6.0),
+                            VectorIcon::Close,
+                            Color32::WHITE,
+                        );
+                        if cresp.clicked() {
+                            state.active_profile = None;
+                        }
+
+                        // Profile content area
+                        Frame::new()
+                            .inner_margin(Margin::same(16))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal_centered(|ui| {
+                                        let av_tex = prof.user.avatar_url(128).and_then(|url| {
+                                            images
+                                                .get_or_request(
+                                                    &url,
+                                                    ImageKind::Avatar,
+                                                    rt,
+                                                    on_image.clone(),
+                                                )
+                                                .cloned()
+                                        });
+                                        let _ = paint_avatar(
+                                            ui,
+                                            68.0,
+                                            av_tex.as_ref(),
+                                            &prof.user.id,
+                                            &prof.user.initial(),
+                                            Some((st, Color32::from_rgb(0x18, 0x19, 0x1E))),
+                                            &theme,
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(
+                                                    prof.guild_nick
+                                                        .as_deref()
+                                                        .unwrap_or_else(|| prof.user.display_name()),
+                                                )
+                                                .strong()
+                                                .size(17.5)
+                                                .color(theme.text_header),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("@{}", prof.user.username))
+                                                    .size(12.5)
+                                                    .color(theme.text_muted),
+                                            );
+                                            if !prof.pronouns.is_empty() {
+                                                ui.label(
+                                                    RichText::new(&prof.pronouns)
+                                                        .size(11.5)
+                                                        .color(theme.text_muted),
+                                                );
+                                            }
+                                        });
+                                    });
+
+                                    ui.add_space(12.0);
+                                    // Inner dark details card
+                                    Frame::new()
+                                        .fill(theme.bg_tertiary)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                                        .inner_margin(Margin::same(12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.vertical(|ui| {
+                                                if prof.loading {
+                                                    ui.label(
+                                                        RichText::new("Loading profile details...")
+                                                            .size(12.0)
+                                                            .color(theme.text_muted),
+                                                    );
+                                                }
+                                                if let Some(p) = &pres {
+                                                    if let Some(cs) = &p.custom_status {
+                                                        ui.label(
+                                                            RichText::new(cs)
+                                                                .size(12.5)
+                                                                .color(theme.text_normal),
+                                                        );
+                                                        ui.add_space(8.0);
+                                                    }
+                                                }
+                                                if !prof.bio.trim().is_empty() {
+                                                    ui.label(
+                                                        RichText::new("ABOUT ME")
+                                                            .strong()
+                                                            .size(10.5)
+                                                            .color(theme.text_muted),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(&prof.bio)
+                                                            .size(12.5)
+                                                            .color(theme.text_normal),
+                                                    );
+                                                    ui.add_space(8.0);
+                                                }
+                                                ui.label(
+                                                    RichText::new("DISCORD MEMBER SINCE")
+                                                        .strong()
+                                                        .size(10.5)
+                                                        .color(theme.text_muted),
+                                                );
+                                                ui.label(
+                                                    RichText::new(snowflake_to_date_string(
+                                                        &prof.user.id,
+                                                    ))
+                                                    .size(12.5)
+                                                    .color(theme.text_normal),
+                                                );
+
+                                                if !prof.guild_roles.is_empty() {
+                                                    ui.add_space(8.0);
+                                                    ui.label(
+                                                        RichText::new("ROLES")
+                                                            .strong()
+                                                            .size(10.5)
+                                                            .color(theme.text_muted),
+                                                    );
+                                                    ui.add_space(3.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing =
+                                                            vec2(4.0, 4.0);
+                                                        for role in prof.guild_roles.iter().take(10)
+                                                        {
+                                                            let rc = if role.color != 0 {
+                                                                rgb_from_u32(role.color)
+                                                            } else {
+                                                                theme.text_normal
+                                                            };
+                                                            pill_badge(
+                                                                ui,
+                                                                &role.name,
+                                                                Color32::from_rgb(0x23, 0x25, 0x2E),
+                                                                rc,
+                                                            );
+                                                        }
+                                                    });
+                                                }
+
+                                                if !prof.mutual_guilds.is_empty()
+                                                    || prof.mutual_friends_count > 0
+                                                {
+                                                    ui.add_space(8.0);
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} Mutual Servers  |  {} Mutual Friends",
+                                                            prof.mutual_guilds.len(),
+                                                            prof.mutual_friends_count
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(theme.text_muted),
+                                                    );
+                                                }
+                                            });
+                                        });
+
+                                    ui.add_space(12.0);
+                                    ui.horizontal(|ui| {
+                                        if primary_button(ui, "Message", &theme).clicked() {
+                                            actions
+                                                .push(UiAction::OpenDmWithUser(prof.user.id.clone()));
+                                            state.active_profile = None;
+                                        }
+                                        if secondary_button(ui, "Copy User ID", &theme).clicked() {
+                                            actions.push(UiAction::CopyText(prof.user.id.clone()));
+                                            state.notify_banner("Copied User ID!");
+                                        }
+                                    });
+                                });
+                            });
+                    });
+                });
+        });
 }

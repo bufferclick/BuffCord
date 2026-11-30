@@ -98,6 +98,10 @@ impl BuffCordConfig {
         self.plugins.get(id).copied().unwrap_or(false)
     }
 
+    pub fn set_plugin_enabled(&mut self, id: &str, enabled: bool) {
+        self.plugins.insert(id.to_string(), enabled);
+    }
+
     pub fn should_auto_hibernate(&self) -> bool {
         self.game_mode.auto_hibernate && self.is_plugin_enabled("game_mode_hibernate")
     }

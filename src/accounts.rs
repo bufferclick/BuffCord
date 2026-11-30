@@ -59,6 +59,7 @@ impl AccountEntry {
             .to_string()
     }
 
+    #[allow(dead_code)]
     pub fn avatar_url(&self) -> Option<String> {
         let uid = self.discord_user_id.as_deref()?;
         let hash = self.avatar_hash.as_deref()?;
@@ -76,6 +77,7 @@ impl AccountEntry {
         unprotect_string(enc).ok().filter(|t| !t.is_empty())
     }
 
+    #[allow(dead_code)]
     pub fn to_public(&self, active_profile_id: Option<&str>) -> PublicAccountInfo {
         PublicAccountInfo {
             profile_id: self.profile_id.clone(),
@@ -312,6 +314,7 @@ impl AccountStore {
         removed
     }
 
+    #[allow(dead_code)]
     pub fn public_list(&self) -> Vec<PublicAccountInfo> {
         self.accounts
             .iter()

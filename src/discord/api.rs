@@ -3,7 +3,7 @@
 use crate::discord::{
     DiscordAttachment, DiscordChannel, DiscordEmbed, DiscordEmbedField, DiscordGuild,
     DiscordMessage, DiscordProfile, DiscordQuest, DiscordReaction, DiscordRole, DiscordUser,
-    MessageReplyPreview,
+    MessageReplyPreview, Relationship,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
@@ -419,6 +419,102 @@ pub async fn fetch_me(token: &str) -> Result<DiscordUser, String> {
     }
     let val: Value = resp.json().await.map_err(|e| e.to_string())?;
     Ok(parse_user(&val))
+}
+
+/// Fast REST hydration for server list (runs in parallel with Gateway handshake).
+pub async fn fetch_guilds(token: &str) -> Result<Vec<DiscordGuild>, String> {
+    let resp = client()
+        .get(format!("{API_BASE}/users/@me/guilds"))
+        .headers(auth_headers(Some(token)))
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let arr: Vec<Value> = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(arr.iter().map(parse_guild).collect())
+}
+
+/// Fast REST hydration for a single server's channel list when clicked before Gateway READY finishes.
+pub async fn fetch_guild_channels(
+    token: &str,
+    guild_id: &str,
+) -> Result<Vec<DiscordChannel>, String> {
+    let resp = client()
+        .get(format!("{API_BASE}/guilds/{guild_id}/channels"))
+        .headers(auth_headers(Some(token)))
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let arr: Vec<Value> = resp.json().await.map_err(|e| e.to_string())?;
+    let mut channels: Vec<DiscordChannel> = arr
+        .iter()
+        .map(|c| parse_channel(c, Some(guild_id)))
+        .collect();
+    channels.sort_by_key(|c| c.position);
+    Ok(channels)
+}
+
+/// Fast REST hydration for Direct Message channels.
+pub async fn fetch_dm_channels(token: &str) -> Result<Vec<DiscordChannel>, String> {
+    let resp = client()
+        .get(format!("{API_BASE}/users/@me/channels"))
+        .headers(auth_headers(Some(token)))
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let arr: Vec<Value> = resp.json().await.map_err(|e| e.to_string())?;
+    let mut dms: Vec<DiscordChannel> = arr.iter().map(|c| parse_channel(c, None)).collect();
+    dms.sort_by(|a, b| {
+        let la = a
+            .last_message_id
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let lb = b
+            .last_message_id
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        lb.cmp(&la)
+    });
+    Ok(dms)
+}
+
+/// Fast REST hydration for friends / relationships.
+pub async fn fetch_relationships(token: &str) -> Result<Vec<Relationship>, String> {
+    let resp = client()
+        .get(format!("{API_BASE}/users/@me/relationships"))
+        .headers(auth_headers(Some(token)))
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let arr: Vec<Value> = resp.json().await.map_err(|e| e.to_string())?;
+    let mut rels = Vec::new();
+    for r in &arr {
+        let user_val = r.get("user").unwrap_or(r);
+        let user = parse_user(user_val);
+        let id = r
+            .get("id")
+            .and_then(|x| x.as_str())
+            .unwrap_or(&user.id)
+            .to_string();
+        let kind = r.get("type").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+        if !id.is_empty() {
+            rels.push(Relationship { id, kind, user });
+        }
+    }
+    Ok(rels)
 }
 
 pub async fn fetch_messages(
