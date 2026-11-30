@@ -7,8 +7,8 @@ use egui::{ColorImage, TextureHandle, TextureOptions};
 use image::imageops::FilterType;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-const MAX_SERVER_ICONS: usize = 300; // Server icons kept separate so avatars NEVER evict server rail!
-const MAX_SMALL_TEXTURES: usize = 400; // Avatars & custom emojis (~9 KB each)
+const MAX_SERVER_ICONS: usize = 250; // Server icons kept separate so avatars NEVER evict server rail!
+const MAX_SMALL_TEXTURES: usize = 256; // Avatars & custom emojis (~9 KB each)
 const MAX_LARGE_TEXTURES: usize = 20; // Chat image attachments & profile banners
 const MAX_LIGHTBOX_TEXTURES: usize = 2; // Full-resolution in-app lightbox previews
 

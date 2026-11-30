@@ -6185,7 +6185,7 @@ fn render_image_lightbox_overlay<F>(
         .show(ctx, |ui| {
             Frame::new()
                 .fill(Color32::from_rgb(16, 16, 18))
-                .stroke(Stroke::new(1.0, theme.border_subtle))
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
