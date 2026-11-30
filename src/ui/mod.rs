@@ -652,22 +652,33 @@ fn render_guild_rail<F>(
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    let guilds_snapshot: Vec<(String, String, Option<String>, String, Vec<String>)> =
-                        state
-                            .guilds
-                            .iter()
-                            .map(|g| {
-                                (
-                                    g.id.clone(),
-                                    g.name.clone(),
-                                    g.icon_url(),
-                                    g.initials(),
-                                    g.channels.iter().map(|c| c.id.clone()).collect(),
-                                )
-                            })
-                            .collect();
+                    struct GuildRailItem {
+                        id: String,
+                        name: String,
+                        icon_url: Option<String>,
+                        initials: String,
+                        channel_ids: Vec<String>,
+                    }
+                    let guilds_snapshot: Vec<GuildRailItem> = state
+                        .guilds
+                        .iter()
+                        .map(|g| GuildRailItem {
+                            id: g.id.clone(),
+                            name: g.name.clone(),
+                            icon_url: g.icon_url(),
+                            initials: g.initials(),
+                            channel_ids: g.channels.iter().map(|c| c.id.clone()).collect(),
+                        })
+                        .collect();
 
-                    for (gid, gname, icon_url, initials, ch_ids) in guilds_snapshot {
+                    for item in guilds_snapshot {
+                        let GuildRailItem {
+                            id: gid,
+                            name: gname,
+                            icon_url,
+                            initials,
+                            channel_ids: ch_ids,
+                        } = item;
                         let selected = state.selected_guild_id.as_deref() == Some(gid.as_str());
                         let mut unread = false;
                         let mut mentions = 0u32;
