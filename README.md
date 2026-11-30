@@ -2,19 +2,19 @@
 
 > **Ultra-low-RAM pure-Rust native Windows Discord client made by Buffer — inspired by [Vencord](https://github.com/Vendicated/Vencord).**
 
-BuffCord **v3.0.0** completely replaces Electron and always-on Chromium WebView2 with a **100% pure-Rust native Discord client** (`tao` + `egui` + zero-GPU-driver Win32 GDI software rasterizer + native Rust Discord Gateway v10 & REST v9).
+BuffCord **v3.2.0** completely replaces Electron and always-on Chromium WebView2 with a **100% pure-Rust native Discord client** (`tao` + `egui` + zero-GPU-driver Win32 GDI software rasterizer + native Rust Discord Gateway v9 & REST v9) — running at **~17–22 MB RAM**!
 
 ---
 
-## Why BuffCord v3.0.0?
+## Why BuffCord v3.2.0?
 
-| Metric | Official Discord (Electron) | WebView2 Wrappers | **BuffCord v3.0.0 (`BC.exe`)** |
+| Metric | Official Discord (Electron) | WebView2 Wrappers | **BuffCord v3.2.0 (`BC.exe`)** |
 |---|---|---|---|
-| **Active RAM Usage** | ~350–650 MB | ~250–400 MB | **~20–38 MB** (single process!) |
+| **Active RAM Usage** | ~350–650 MB | ~250–400 MB | **~17–22 MB** (single process!) |
 | **Game Mode / Background RAM** | ~300–500 MB | ~100–200 MB | **~5–10 MB** (0% CPU / 0% GPU) |
 | **Cold Startup Speed** | 3–8 seconds | 2–5 seconds | **<50 ms** (instant disk-cached open!) |
-| **Channel Switching** | 50–300 ms | 20–100 ms | **Instant (~0.001s)** with hover prefetch |
-| **Game Mode Resume** | N/A | 500 ms–2s | **Instant (<5 ms)** |
+| **Server Folders & Order** | Native | Native | **Exact Discord Server Folders & Order** |
+| **Embeds & Components V2** | Native | Native | **Native Rich Embeds & Components V2** |
 | **Profile Cards** | Native | Often clipped/blank | **100% Native Rust Profile Cards** |
 | **QuickCSS Custom Themes** | Requires mod | Heavy CSS reflow | **Live Pure-Rust QuickCSS Engine** |
 
@@ -22,8 +22,10 @@ BuffCord **v3.0.0** completely replaces Electron and always-on Chromium WebView2
 
 ## Key Features
 
-- **≤50 MB Active RAM & ~5–10 MB Game Mode**: Zero Electron, zero always-on Chromium processes, and zero DX11/Vulkan GPU driver DLL memory overhead. When you switch to a game, BuffCord releases its backbuffer and trims working-set memory to ~5–10 MB (0% CPU/GPU) while staying connected to Discord via its native Rust Gateway v10 client.
-- **Instant Cold Open & Instant Switching**: Persists your server list, channels, DMs, and recent chat messages locally so `BC.exe` opens visually in **<50 ms**, with hover-prefetching for instant channel switching.
+- **~17–22 MB Active RAM & ~5–10 MB Game Mode**: Zero Electron, zero always-on Chromium processes, and zero DX11/Vulkan GPU driver DLL memory overhead. When you switch to a game, BuffCord releases its backbuffer and trims working-set memory to ~5–10 MB (0% CPU/GPU) while staying connected to Discord via its native Rust Gateway client.
+- **Exact Discord Server Order & Collapsible Server Folders**: Automatically decodes your Discord `PreloadedUserSettings` server order & folders (both from Gateway `READY` and REST) and persists them locally, rendering collapsed 2×2 mini-grid folder icons and smooth color-tinted expanded folders.
+- **Rich Embeds & Discord Components V2**: Full native rendering for Rich Embeds (thumbnails, full-width images, inline multi-column fields, author/footer icons, markdown) AND Discord **Components V2** (Containers with accent stripes & spoilers, Sections with Thumbnail/Button accessories, Text Displays with headings/subtext/masked links, Media Galleries, Files, Separators, Action Rows, Buttons, and Select Menus).
+- **1-Key Factory Reset (`Ctrl + Alt + Shift + F`)**: Press **`Ctrl + Alt + Shift + F`** anywhere inside BuffCord (or hold **`Ctrl + Shift + Alt`** and click **Add Account**) to completely wipe all saved accounts, tokens, QuickCSS, settings, profiles, and disk cache back to a clean first-run state.
 - **Zero-Emoji Native Discord Look**: Crisp monochrome geometric vector icons, native dark Windows title bar, authentic Discord layout (Server Rail, Channels/DMs, Chat Feed, Member List, User Panel).
 - **Non-Blank Native Profile Cards**: Click any avatar, username, `@mention`, or member list row to view full Discord Profile Cards (custom banner or accent color, avatar + status dot, badges, custom status, About Me bio, Discord & Server join dates, colored server roles, mutuals, and 1-click Message / Copy ID).
 - **Live QuickCSS Theme Engine**: Paste standard Discord/Vencord `:root` CSS variables (`--background-primary`, `--background-secondary`, `--background-tertiary`, `--brand-experiment`, `--text-normal`, `--radius`) and selectors (`.guilds`, `.sidebar`, `.chat`, `.composer`, `.profile-card`) in **BuffCord Settings -> QuickCSS** and watch your theme update live. Includes built-in **Midnight Obsidian** and **Pure OLED Black** presets.

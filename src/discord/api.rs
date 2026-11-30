@@ -1,9 +1,10 @@
 //! Pure-Rust Discord REST API v9 client (`reqwest` over `rustls-tls`, zero OpenSSL, zero telemetry).
 
 use crate::discord::{
-    DiscordAttachment, DiscordChannel, DiscordEmbed, DiscordEmbedField, DiscordGuild,
-    DiscordMessage, DiscordProfile, DiscordQuest, DiscordReaction, DiscordRole, DiscordUser,
-    MessageReplyPreview, Relationship,
+    parse_user_settings_proto_guild_folders, safe_prefix, DiscordAttachment, DiscordChannel,
+    DiscordEmbed, DiscordEmbedField, DiscordGuild, DiscordMessage, DiscordProfile, DiscordQuest,
+    DiscordReaction, DiscordRole, DiscordUser, GuildFolder, MediaGalleryItem, MessageComponent,
+    MessageReplyPreview, Relationship, SelectOption, UnfurledMediaItem,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
@@ -222,6 +223,227 @@ pub fn parse_guild(v: &Value) -> DiscordGuild {
     }
 }
 
+fn parse_unfurled_media(v: &Value) -> UnfurledMediaItem {
+    UnfurledMediaItem {
+        url: v.get("url").and_then(Value::as_str).unwrap_or_default().to_string(),
+        proxy_url: v
+            .get("proxy_url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        content_type: v
+            .get("content_type")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        width: v.get("width").and_then(Value::as_u64).map(|n| n as u32),
+        height: v.get("height").and_then(Value::as_u64).map(|n| n as u32),
+    }
+}
+
+pub fn parse_components(v: Option<&Value>) -> Vec<MessageComponent> {
+    let Some(arr) = v.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter().filter_map(|c| parse_component(c, 0)).collect()
+}
+
+fn parse_component(v: &Value, depth: u8) -> Option<MessageComponent> {
+    // Guard against pathological nesting depth
+    if depth > 8 {
+        return None;
+    }
+    let kind = v.get("type").and_then(Value::as_u64)?;
+    match kind {
+        1 => {
+            let children = v
+                .get("components")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| parse_component(c, depth + 1))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(MessageComponent::ActionRow {
+                components: children,
+            })
+        }
+        2 => {
+            let style = v.get("style").and_then(Value::as_u64).unwrap_or(2) as u8;
+            let label = v
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let emoji_name = v
+                .get("emoji")
+                .and_then(|e| e.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let url = v
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let disabled = v.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+            Some(MessageComponent::Button {
+                style,
+                label,
+                emoji_name,
+                url,
+                disabled,
+            })
+        }
+        3 | 5 | 6 | 7 | 8 => {
+            let placeholder = v
+                .get("placeholder")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let disabled = v.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+            let options = v
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|o| SelectOption {
+                            label: o
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            description: o
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            default: o.get("default").and_then(Value::as_bool).unwrap_or(false),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(MessageComponent::SelectMenu {
+                placeholder,
+                options,
+                disabled,
+            })
+        }
+        9 => {
+            let children = v
+                .get("components")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| parse_component(c, depth + 1))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let accessory = v
+                .get("accessory")
+                .and_then(|a| parse_component(a, depth + 1))
+                .map(Box::new);
+            Some(MessageComponent::Section {
+                components: children,
+                accessory,
+            })
+        }
+        10 => {
+            let content = v
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            Some(MessageComponent::TextDisplay { content })
+        }
+        11 => {
+            let media = v
+                .get("media")
+                .map(parse_unfurled_media)
+                .unwrap_or_default();
+            let description = v
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let spoiler = v.get("spoiler").and_then(Value::as_bool).unwrap_or(false);
+            Some(MessageComponent::Thumbnail {
+                media,
+                description,
+                spoiler,
+            })
+        }
+        12 => {
+            let items = v
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|item| MediaGalleryItem {
+                            media: item
+                                .get("media")
+                                .map(parse_unfurled_media)
+                                .unwrap_or_default(),
+                            description: item
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string),
+                            spoiler: item
+                                .get("spoiler")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(MessageComponent::MediaGallery { items })
+        }
+        13 => {
+            let file = v.get("file").map(parse_unfurled_media).unwrap_or_default();
+            let name = v
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let size = v.get("size").and_then(Value::as_u64);
+            let spoiler = v.get("spoiler").and_then(Value::as_bool).unwrap_or(false);
+            Some(MessageComponent::File {
+                file,
+                name,
+                size,
+                spoiler,
+            })
+        }
+        14 => {
+            let divider = v.get("divider").and_then(Value::as_bool).unwrap_or(true);
+            let spacing = v.get("spacing").and_then(Value::as_u64).unwrap_or(1) as u8;
+            Some(MessageComponent::Separator { divider, spacing })
+        }
+        17 => {
+            let children = v
+                .get("components")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| parse_component(c, depth + 1))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let accent_color = v
+                .get("accent_color")
+                .and_then(Value::as_u64)
+                .map(|c| c as u32);
+            let spoiler = v.get("spoiler").and_then(Value::as_bool).unwrap_or(false);
+            Some(MessageComponent::Container {
+                components: children,
+                accent_color,
+                spoiler,
+            })
+        }
+        _ => None,
+    }
+}
+
 pub fn parse_message(v: &Value, self_user_id: &str) -> DiscordMessage {
     let author = v.get("author").map(parse_user).unwrap_or_default();
 
@@ -273,9 +495,33 @@ pub fn parse_message(v: &Value, self_user_id: &str) -> DiscordMessage {
                         .and_then(|a| a.get("name"))
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    author_url: e
+                        .get("author")
+                        .and_then(|a| a.get("url"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    author_icon_url: e
+                        .get("author")
+                        .and_then(|a| a.get("proxy_icon_url").or_else(|| a.get("icon_url")))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    provider_name: e
+                        .get("provider")
+                        .and_then(|p| p.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     footer_text: e
                         .get("footer")
                         .and_then(|f| f.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    footer_icon_url: e
+                        .get("footer")
+                        .and_then(|f| f.get("proxy_icon_url").or_else(|| f.get("icon_url")))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    timestamp: e
+                        .get("timestamp")
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     image_url: e
@@ -373,6 +619,9 @@ pub fn parse_message(v: &Value, self_user_id: &str) -> DiscordMessage {
                     .any(|u| u.get("id").and_then(Value::as_str) == Some(self_user_id))
             });
 
+    let components = parse_components(v.get("components"));
+    let flags = v.get("flags").and_then(Value::as_u64).unwrap_or(0);
+
     DiscordMessage {
         id: v.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
         channel_id: v
@@ -398,6 +647,8 @@ pub fn parse_message(v: &Value, self_user_id: &str) -> DiscordMessage {
             .map(str::to_string),
         attachments,
         embeds,
+        components,
+        flags,
         reactions,
         reply_to,
         mentions_me: mention_everyone || direct_mention,
@@ -517,6 +768,25 @@ pub async fn fetch_relationships(token: &str) -> Result<Vec<Relationship>, Strin
     Ok(rels)
 }
 
+/// Fast REST hydration for user's exact Discord server order & folders (`PreloadedUserSettings`).
+pub async fn fetch_guild_folders(token: &str) -> Result<Vec<GuildFolder>, String> {
+    let resp = client()
+        .get(format!("{API_BASE}/users/@me/settings-proto/1"))
+        .headers(auth_headers(Some(token)))
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let b64 = val
+        .get("settings")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Ok(parse_user_settings_proto_guild_folders(b64))
+}
+
 pub async fn fetch_messages(
     token: &str,
     channel_id: &str,
@@ -529,24 +799,48 @@ pub async fn fetch_messages(
         url.push_str("&before=");
         url.push_str(b);
     }
-    let resp = client()
-        .get(url)
-        .headers(auth_headers(Some(token)))
-        .send()
-        .await
-        .map_err(|e| format!("Network error: {e}"))?;
 
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
+    for attempt in 0..2 {
+        let resp = client()
+            .get(&url)
+            .headers(auth_headers(Some(token)))
+            .send()
+            .await
+            .map_err(|e| format!("Network error: {e}"))?;
+
+        let status = resp.status();
+        if status.as_u16() == 429 && attempt == 0 {
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            let retry_secs = body
+                .get("retry_after")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0)
+                .clamp(0.25, 3.0);
+            tokio::time::sleep(Duration::from_secs_f64(retry_secs)).await;
+            continue;
+        }
+
+        if status.as_u16() == 403 {
+            return Err("No permission to view this channel (HTTP 403)".to_string());
+        }
+        if status.as_u16() == 404 {
+            return Err("Channel not found (HTTP 404)".to_string());
+        }
+        if !status.is_success() {
+            return Err(format!("Failed to load messages (HTTP {})", status.as_u16()));
+        }
+
+        let arr: Vec<Value> = resp.json().await.map_err(|e| e.to_string())?;
+        let mut msgs: Vec<DiscordMessage> = arr
+            .iter()
+            .map(|v| parse_message(v, self_user_id))
+            .collect();
+        // Discord returns newest-first; flip to chronological order
+        msgs.reverse();
+        return Ok(msgs);
     }
-    let arr: Vec<Value> = resp.json().await.map_err(|e| e.to_string())?;
-    let mut msgs: Vec<DiscordMessage> = arr
-        .iter()
-        .map(|v| parse_message(v, self_user_id))
-        .collect();
-    // Discord returns newest-first; flip to chronological order
-    msgs.reverse();
-    Ok(msgs)
+
+    Err("Rate limited by Discord (HTTP 429) — please retry".to_string())
 }
 
 pub async fn send_message(
@@ -778,7 +1072,7 @@ pub async fn fetch_user_profile(
                     let name = guild_names_map
                         .get(id)
                         .cloned()
-                        .unwrap_or_else(|| format!("Server {}", &id[..id.len().min(6)]));
+                        .unwrap_or_else(|| format!("Server {}", safe_prefix(id, 6)));
                     Some((id.to_string(), name))
                 })
                 .collect()
@@ -1094,4 +1388,92 @@ fn percent_encode_uri(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_components_v2_container_section_gallery_file_separator() {
+        let payload = json!({
+            "id": "12345",
+            "channel_id": "67890",
+            "flags": 32768,
+            "author": { "id": "1", "username": "bot", "bot": true },
+            "content": "",
+            "timestamp": "2026-11-29T12:00:00.000000+00:00",
+            "components": [
+                {
+                    "type": 17,
+                    "accent_color": 5793266,
+                    "spoiler": false,
+                    "components": [
+                        {
+                            "type": 9,
+                            "components": [
+                                { "type": 10, "content": "## Release v3.2.0" },
+                                { "type": 10, "content": "Zero crashes & Components V2!" }
+                            ],
+                            "accessory": {
+                                "type": 11,
+                                "media": { "url": "https://cdn.discordapp.com/icons/1/a.png" },
+                                "description": "Icon",
+                                "spoiler": false
+                            }
+                        },
+                        { "type": 14, "divider": true, "spacing": 2 },
+                        {
+                            "type": 12,
+                            "items": [
+                                {
+                                    "media": { "url": "https://cdn.discordapp.com/a.png", "width": 640, "height": 360 },
+                                    "description": "Screenshot",
+                                    "spoiler": true
+                                }
+                            ]
+                        },
+                        {
+                            "type": 13,
+                            "file": { "url": "https://cdn.discordapp.com/report.pdf" },
+                            "name": "report.pdf",
+                            "size": 102400
+                        },
+                        {
+                            "type": 1,
+                            "components": [
+                                { "type": 2, "style": 5, "label": "Docs", "url": "https://discord.com" }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let msg = parse_message(&payload, "99");
+        assert_eq!(msg.flags, 1 << 15);
+        assert_eq!(msg.components.len(), 1);
+        match &msg.components[0] {
+            MessageComponent::Container {
+                accent_color,
+                components,
+                ..
+            } => {
+                assert_eq!(*accent_color, Some(5793266));
+                assert_eq!(components.len(), 5);
+                assert!(matches!(components[0], MessageComponent::Section { .. }));
+                assert!(matches!(
+                    components[1],
+                    MessageComponent::Separator {
+                        divider: true,
+                        spacing: 2
+                    }
+                ));
+                assert!(matches!(components[2], MessageComponent::MediaGallery { .. }));
+                assert!(matches!(components[3], MessageComponent::File { .. }));
+                assert!(matches!(components[4], MessageComponent::ActionRow { .. }));
+            }
+            other => panic!("expected Container, got {other:?}"),
+        }
+    }
 }

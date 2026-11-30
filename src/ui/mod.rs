@@ -17,9 +17,10 @@ use crate::css::{BuffCordTheme, PRESET_MIDNIGHT_CSS, PRESET_OLED_BLACK_CSS};
 use crate::discord::images::{DecodedImage, ImageCache, ImageKind};
 use crate::discord::remote_auth::QrMatrix;
 use crate::discord::{
-    format_message_timestamp, snowflake_to_date_string, DiscordChannel, DiscordGuild,
-    DiscordMessage, DiscordProfile, DiscordQuest, DiscordRole, DiscordUser, MemberListRow,
-    PresenceStatus, ReadStateTracker, Relationship, UserPresence,
+    format_message_timestamp, snowflake_to_date_string, DiscordAttachment, DiscordChannel,
+    DiscordEmbed, DiscordGuild, DiscordMessage, DiscordProfile, DiscordQuest, DiscordRole,
+    DiscordUser, GuildFolder, MemberListRow, MessageComponent, PresenceStatus, ReadStateTracker,
+    Relationship, UserPresence,
 };
 use crate::memory::MemoryStats;
 use crate::plugins::BUILTIN_PLUGINS;
@@ -152,12 +153,14 @@ pub struct BuffCordUiState {
     pub self_user: Option<DiscordUser>,
     pub self_status: PresenceStatus,
     pub guilds: Vec<DiscordGuild>,
+    pub guild_folders: Vec<GuildFolder>,
     pub dm_channels: Vec<DiscordChannel>,
     pub relationships: Vec<Relationship>,
     pub users: HashMap<String, DiscordUser>,
     pub presences: HashMap<String, UserPresence>,
     pub messages: HashMap<String, Vec<DiscordMessage>>,
     pub loading_channels: HashSet<String>,
+    pub channel_errors: HashMap<String, String>,
     pub member_lists: HashMap<String, Vec<MemberListRow>>,
     pub typing_users: HashMap<String, Vec<(String, String, Instant)>>,
     pub read_state: ReadStateTracker,
@@ -165,6 +168,10 @@ pub struct BuffCordUiState {
     // Active navigation
     pub selected_guild_id: Option<String>,
     pub selected_channel_id: Option<String>,
+    pub last_channel_by_guild: HashMap<String, String>,
+    pub expanded_folders: HashSet<String>,
+    pub revealed_spoilers: HashSet<String>,
+    pub last_prefetch_at: Option<Instant>,
     pub main_view: MainView,
     pub friends_filter: FriendsFilter,
     pub dm_filter: String,
@@ -246,18 +253,24 @@ impl BuffCordUiState {
             self_user: None,
             self_status: PresenceStatus::Online,
             guilds: Vec::new(),
+            guild_folders: Vec::new(),
             dm_channels: Vec::new(),
             relationships: Vec::new(),
             users: HashMap::new(),
             presences: HashMap::new(),
             messages: HashMap::new(),
             loading_channels: HashSet::new(),
+            channel_errors: HashMap::new(),
             member_lists: HashMap::new(),
             typing_users: HashMap::new(),
             read_state: ReadStateTracker::default(),
 
             selected_guild_id: None,
             selected_channel_id: None,
+            last_channel_by_guild: HashMap::new(),
+            expanded_folders: HashSet::new(),
+            revealed_spoilers: HashSet::new(),
+            last_prefetch_at: None,
             main_view: MainView::Chat,
             friends_filter: FriendsFilter::Online,
             dm_filter: String::new(),
@@ -360,6 +373,12 @@ where
     state.theme.apply_to_egui(ctx);
     let mut actions = Vec::new();
     let factory_chord = is_factory_reset_chord_held(ctx);
+
+    // Global Ctrl + Alt + Shift + F Factory Reset shortcut (works anywhere in BuffCord!)
+    if factory_chord && ctx.input(|i| i.key_pressed(Key::F)) {
+        actions.push(UiAction::FactoryReset);
+        return actions;
+    }
 
     // Expire old typing indicators & transient banners
     let now = Instant::now();
@@ -652,6 +671,7 @@ fn render_guild_rail<F>(
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
+
                     struct GuildRailItem {
                         id: String,
                         name: String,
@@ -659,72 +679,323 @@ fn render_guild_rail<F>(
                         initials: String,
                         channel_ids: Vec<String>,
                     }
-                    let guilds_snapshot: Vec<GuildRailItem> = state
+
+                    let guild_map: HashMap<String, GuildRailItem> = state
                         .guilds
                         .iter()
-                        .map(|g| GuildRailItem {
-                            id: g.id.clone(),
-                            name: g.name.clone(),
-                            icon_url: g.icon_url(),
-                            initials: g.initials(),
-                            channel_ids: g.channels.iter().map(|c| c.id.clone()).collect(),
+                        .map(|g| {
+                            (
+                                g.id.clone(),
+                                GuildRailItem {
+                                    id: g.id.clone(),
+                                    name: g.name.clone(),
+                                    icon_url: g.icon_url(),
+                                    initials: g.initials(),
+                                    channel_ids: g.channels.iter().map(|c| c.id.clone()).collect(),
+                                },
+                            )
                         })
                         .collect();
 
-                    for item in guilds_snapshot {
-                        let GuildRailItem {
-                            id: gid,
-                            name: gname,
-                            icon_url,
-                            initials,
-                            channel_ids: ch_ids,
-                        } = item;
-                        let selected = state.selected_guild_id.as_deref() == Some(gid.as_str());
-                        let mut unread = false;
-                        let mut mentions = 0u32;
-                        for cid in &ch_ids {
-                            if state.read_state.is_unread(cid) {
-                                unread = true;
-                            }
-                            mentions += state.read_state.mentions(cid);
+                    // Build ordered rail entries from user's exact Discord guild_folders,
+                    // prepending any newly joined guilds not yet listed in guild_folders.
+                    let mut seen: HashSet<String> = HashSet::new();
+                    let mut ordered_folders: Vec<(String, GuildFolder)> = Vec::new();
+                    for (idx, f) in state.guild_folders.iter().enumerate() {
+                        let valid_ids: Vec<String> = f
+                            .guild_ids
+                            .iter()
+                            .filter(|gid| guild_map.contains_key(*gid) && seen.insert((*gid).clone()))
+                            .cloned()
+                            .collect();
+                        if !valid_ids.is_empty() {
+                            ordered_folders.push((
+                                f.folder_key(idx),
+                                GuildFolder {
+                                    id: f.id,
+                                    name: f.name.clone(),
+                                    color: f.color,
+                                    guild_ids: valid_ids,
+                                },
+                            ));
                         }
-                        let tex = icon_url.as_deref().and_then(|url| {
-                            images
-                                .get_or_request(url, ImageKind::ServerIcon, rt, on_image.clone())
-                                .cloned()
-                        });
+                    }
 
-                        let resp = paint_guild_pill(
-                            ui,
-                            selected,
-                            unread,
-                            mentions,
-                            tex.as_ref(),
-                            Some(initials.as_str()),
-                            false,
-                            &gname,
-                            &theme,
-                        );
-                        if resp.clicked() {
-                            state.selected_guild_id = Some(gid.clone());
-                            state.main_view = MainView::Chat;
-                            let first_text = state
-                                .guilds
-                                .iter()
-                                .find(|g| g.id == gid)
-                                .and_then(|g| g.channels.iter().find(|c| c.is_text_like()))
-                                .map(|c| c.id.clone());
-                            if let Some(cid) = first_text {
-                                state.selected_channel_id = Some(cid.clone());
-                                state.scroll_to_bottom = true;
-                                actions.push(UiAction::SelectChannel {
-                                    guild_id: Some(gid),
-                                    channel_id: cid,
-                                });
-                            } else {
-                                state.selected_channel_id = None;
-                                actions.push(UiAction::FetchGuildChannels(gid));
+                    let mut unlisted: Vec<(String, GuildFolder)> = Vec::new();
+                    for g in &state.guilds {
+                        if seen.insert(g.id.clone()) {
+                            unlisted.push((
+                                format!("single_{}", g.id),
+                                GuildFolder {
+                                    id: None,
+                                    name: None,
+                                    color: None,
+                                    guild_ids: vec![g.id.clone()],
+                                },
+                            ));
+                        }
+                    }
+                    unlisted.extend(ordered_folders);
+
+                    let select_guild = |gid: String,
+                                        state: &mut BuffCordUiState,
+                                        actions: &mut Vec<UiAction>| {
+                        state.selected_guild_id = Some(gid.clone());
+                        state.main_view = MainView::Chat;
+                        let target_ch = state
+                            .guilds
+                            .iter()
+                            .find(|g| g.id == gid)
+                            .and_then(|g| {
+                                // 1. Prefer previously visited channel in this server
+                                if let Some(prev) = state.last_channel_by_guild.get(&gid) {
+                                    if g.channels.iter().any(|c| c.id == *prev && c.is_text_like()) {
+                                        return Some(prev.clone());
+                                    }
+                                }
+                                // 2. Prefer common public channels (general / chat / lobby)
+                                g.channels
+                                    .iter()
+                                    .find(|c| {
+                                        c.kind == 0
+                                            && matches!(
+                                                c.name.to_ascii_lowercase().as_str(),
+                                                "general" | "chat" | "lobby" | "main"
+                                            )
+                                    })
+                                    // 3. Otherwise first standard text channel (kind == 0)
+                                    .or_else(|| g.channels.iter().find(|c| c.kind == 0))
+                                    // 4. Fallback to any text-like channel
+                                    .or_else(|| g.channels.iter().find(|c| c.is_text_like()))
+                                    .map(|c| c.id.clone())
+                            });
+
+                        if let Some(cid) = target_ch {
+                            state.selected_channel_id = Some(cid.clone());
+                            state.last_channel_by_guild.insert(gid.clone(), cid.clone());
+                            state.scroll_to_bottom = true;
+                            actions.push(UiAction::SelectChannel {
+                                guild_id: Some(gid),
+                                channel_id: cid,
+                            });
+                        } else {
+                            state.selected_channel_id = None;
+                            actions.push(UiAction::FetchGuildChannels(gid));
+                        }
+                    };
+
+                    for (folder_key, folder) in unlisted {
+                        if !folder.is_folder() {
+                            if let Some(gid) = folder.guild_ids.first() {
+                                if let Some(item) = guild_map.get(gid) {
+                                    let selected =
+                                        state.selected_guild_id.as_deref() == Some(item.id.as_str());
+                                    let mut unread = false;
+                                    let mut mentions = 0u32;
+                                    for cid in &item.channel_ids {
+                                        if state.read_state.is_unread(cid) {
+                                            unread = true;
+                                        }
+                                        mentions += state.read_state.mentions(cid);
+                                    }
+                                    let tex = item.icon_url.as_deref().and_then(|url| {
+                                        images
+                                            .get_or_request(
+                                                url,
+                                                ImageKind::ServerIcon,
+                                                rt,
+                                                on_image.clone(),
+                                            )
+                                            .cloned()
+                                    });
+                                    let resp = paint_guild_pill(
+                                        ui,
+                                        selected,
+                                        unread,
+                                        mentions,
+                                        tex.as_ref(),
+                                        Some(item.initials.as_str()),
+                                        false,
+                                        &item.name,
+                                        &theme,
+                                    );
+                                    if resp.clicked() {
+                                        select_guild(item.id.clone(), state, actions);
+                                    }
+                                }
                             }
+                            continue;
+                        }
+
+                        // Collapsible Server Folder!
+                        let is_expanded = state.expanded_folders.contains(&folder_key);
+                        let folder_accent = folder
+                            .color
+                            .filter(|&c| c != 0)
+                            .map(rgb_from_u32)
+                            .unwrap_or(theme.accent);
+                        let folder_label = folder
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("Folder ({})", folder.guild_ids.len()));
+
+                        let mut folder_selected = false;
+                        let mut folder_unread = false;
+                        let mut folder_mentions = 0u32;
+                        for gid in &folder.guild_ids {
+                            if state.selected_guild_id.as_deref() == Some(gid.as_str()) {
+                                folder_selected = true;
+                            }
+                            if let Some(item) = guild_map.get(gid) {
+                                for cid in &item.channel_ids {
+                                    if state.read_state.is_unread(cid) {
+                                        folder_unread = true;
+                                    }
+                                    folder_mentions += state.read_state.mentions(cid);
+                                }
+                            }
+                        }
+
+                        if !is_expanded {
+                            // Collapsed 2x2 mini-grid folder pill
+                            let mut mini_items: Vec<(Option<egui::TextureHandle>, String)> =
+                                Vec::new();
+                            for gid in folder.guild_ids.iter().take(4) {
+                                if let Some(item) = guild_map.get(gid) {
+                                    let tex = item.icon_url.as_deref().and_then(|url| {
+                                        images
+                                            .get_or_request(
+                                                url,
+                                                ImageKind::ServerIcon,
+                                                rt,
+                                                on_image.clone(),
+                                            )
+                                            .cloned()
+                                    });
+                                    mini_items.push((tex, item.initials.clone()));
+                                }
+                            }
+                            let resp = paint_collapsed_folder_pill(
+                                ui,
+                                folder_selected,
+                                folder_unread,
+                                folder_mentions,
+                                folder_accent,
+                                &mini_items,
+                                &folder_label,
+                                &theme,
+                            );
+                            if resp.clicked() {
+                                state.expanded_folders.insert(folder_key);
+                            }
+                        } else {
+                            // Expanded folder container with collapse header + child server icons
+                            let container_bg = Color32::from_rgba_unmultiplied(
+                                folder_accent.r(),
+                                folder_accent.g(),
+                                folder_accent.b(),
+                                28,
+                            );
+                            let container_stroke = Color32::from_rgba_unmultiplied(
+                                folder_accent.r(),
+                                folder_accent.g(),
+                                folder_accent.b(),
+                                72,
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add_space(6.0);
+                                Frame::new()
+                                    .fill(container_bg)
+                                    .stroke(Stroke::new(1.0_f32, container_stroke))
+                                    .corner_radius(CornerRadius::same(16))
+                                    .inner_margin(Margin::symmetric(0, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(56.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 6.0;
+                                            let (hdr_r, hdr_resp) = ui.allocate_exact_size(
+                                                vec2(44.0, 34.0),
+                                                Sense::click(),
+                                            );
+                                            let hdr_resp = hdr_resp
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text(format!(
+                                                    "{folder_label} — click to collapse"
+                                                ));
+                                            let p = ui.painter();
+                                            let hdr_bg = Color32::from_rgba_unmultiplied(
+                                                folder_accent.r(),
+                                                folder_accent.g(),
+                                                folder_accent.b(),
+                                                if hdr_resp.hovered() { 95 } else { 58 },
+                                            );
+                                            p.rect_filled(hdr_r, CornerRadius::same(12), hdr_bg);
+                                            // Crisp minimal vector folder glyph
+                                            let fr = hdr_r.shrink2(vec2(12.0, 9.0));
+                                            let tab = Rect::from_min_size(
+                                                fr.min,
+                                                vec2(fr.width() * 0.45, 4.0),
+                                            );
+                                            p.rect_filled(tab, CornerRadius::same(2), folder_accent);
+                                            let body = Rect::from_min_max(
+                                                pos2(fr.min.x, fr.min.y + 3.0),
+                                                fr.max,
+                                            );
+                                            p.rect_filled(
+                                                body,
+                                                CornerRadius::same(3),
+                                                folder_accent,
+                                            );
+                                            if hdr_resp.clicked() {
+                                                state.expanded_folders.remove(&folder_key);
+                                            }
+
+                                            for gid in &folder.guild_ids {
+                                                if let Some(item) = guild_map.get(gid) {
+                                                    let selected =
+                                                        state.selected_guild_id.as_deref()
+                                                            == Some(item.id.as_str());
+                                                    let mut unread = false;
+                                                    let mut mentions = 0u32;
+                                                    for cid in &item.channel_ids {
+                                                        if state.read_state.is_unread(cid) {
+                                                            unread = true;
+                                                        }
+                                                        mentions += state.read_state.mentions(cid);
+                                                    }
+                                                    let tex =
+                                                        item.icon_url.as_deref().and_then(|url| {
+                                                            images
+                                                                .get_or_request(
+                                                                    url,
+                                                                    ImageKind::ServerIcon,
+                                                                    rt,
+                                                                    on_image.clone(),
+                                                                )
+                                                                .cloned()
+                                                        });
+                                                    let resp = paint_folder_child_guild(
+                                                        ui,
+                                                        selected,
+                                                        unread,
+                                                        mentions,
+                                                        tex.as_ref(),
+                                                        &item.initials,
+                                                        &item.name,
+                                                        &theme,
+                                                    );
+                                                    if resp.clicked() {
+                                                        select_guild(
+                                                            item.id.clone(),
+                                                            state,
+                                                            actions,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    });
+                            });
                         }
                     }
                 });
@@ -881,6 +1152,222 @@ fn paint_guild_pill(
             Align2::CENTER_CENTER,
             label,
             FontId::proportional(10.0),
+            Color32::WHITE,
+        );
+    }
+
+    resp.on_hover_text(tooltip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_collapsed_folder_pill(
+    ui: &mut Ui,
+    selected: bool,
+    unread: bool,
+    mentions: u32,
+    folder_accent: Color32,
+    mini_items: &[(Option<egui::TextureHandle>, String)],
+    tooltip: &str,
+    theme: &BuffCordTheme,
+) -> egui::Response {
+    let (row_rect, resp) = ui.allocate_exact_size(vec2(68.0, 44.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    let p = ui.painter();
+
+    if selected || hovered || unread {
+        let pill_h = if selected {
+            34.0
+        } else if hovered {
+            18.0
+        } else {
+            8.0
+        };
+        let pill = Rect::from_min_size(
+            pos2(row_rect.min.x, row_rect.center().y - pill_h * 0.5),
+            vec2(4.0, pill_h),
+        );
+        p.rect_filled(
+            pill,
+            CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: 4,
+                se: 4,
+            },
+            theme.text_header,
+        );
+    }
+
+    let box_rect = Rect::from_center_size(row_rect.center(), vec2(44.0, 44.0));
+    let bg = Color32::from_rgba_unmultiplied(
+        folder_accent.r(),
+        folder_accent.g(),
+        folder_accent.b(),
+        if hovered || selected { 76 } else { 48 },
+    );
+    let stroke_col = Color32::from_rgba_unmultiplied(
+        folder_accent.r(),
+        folder_accent.g(),
+        folder_accent.b(),
+        if hovered || selected { 160 } else { 90 },
+    );
+    p.rect_filled(box_rect, CornerRadius::same(14), bg);
+    p.rect_stroke(
+        box_rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0_f32, stroke_col),
+        egui::StrokeKind::Inside,
+    );
+
+    // 2x2 crisp mini server icon grid inside the collapsed folder
+    let cell = 15.0;
+    let gap = 3.0;
+    let grid_origin = pos2(
+        box_rect.center().x - (cell + gap * 0.5),
+        box_rect.center().y - (cell + gap * 0.5),
+    );
+    for (idx, (tex, init)) in mini_items.iter().take(4).enumerate() {
+        let col = (idx % 2) as f32;
+        let row = (idx / 2) as f32;
+        let mr = Rect::from_min_size(
+            pos2(
+                grid_origin.x + col * (cell + gap),
+                grid_origin.y + row * (cell + gap),
+            ),
+            vec2(cell, cell),
+        );
+        if let Some(t) = tex {
+            p.rect_filled(mr, CornerRadius::same(5), Color32::from_rgb(0x23, 0x24, 0x2B));
+            p.image(
+                t.id(),
+                mr,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            p.rect_filled(mr, CornerRadius::same(5), Color32::from_rgb(0x26, 0x28, 0x32));
+            let short: String = init.chars().take(1).collect();
+            p.text(
+                mr.center(),
+                Align2::CENTER_CENTER,
+                short,
+                FontId::proportional(8.5),
+                theme.text_header,
+            );
+        }
+    }
+
+    if mentions > 0 {
+        let label = if mentions > 99 {
+            "99+".to_string()
+        } else {
+            mentions.to_string()
+        };
+        let badge_w = (label.len() as f32 * 6.5 + 8.0).max(18.0);
+        let badge_rect = Rect::from_min_size(
+            pos2(box_rect.max.x - badge_w + 3.0, box_rect.max.y - 16.0),
+            vec2(badge_w, 16.0),
+        );
+        p.rect_filled(
+            badge_rect.expand(2.0),
+            CornerRadius::same(10),
+            theme.bg_tertiary,
+        );
+        p.rect_filled(badge_rect, CornerRadius::same(8), theme.red);
+        p.text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(10.0),
+            Color32::WHITE,
+        );
+    }
+
+    resp.on_hover_text(format!("{tooltip} — click to expand"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_folder_child_guild(
+    ui: &mut Ui,
+    selected: bool,
+    unread: bool,
+    mentions: u32,
+    tex: Option<&egui::TextureHandle>,
+    initials: &str,
+    tooltip: &str,
+    theme: &BuffCordTheme,
+) -> egui::Response {
+    let (icon_rect, resp) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    let rounding = if selected || hovered { 13 } else { 21 };
+
+    if let Some(t) = tex {
+        p.rect_filled(
+            icon_rect,
+            CornerRadius::same(rounding),
+            Color32::from_rgb(0x23, 0x24, 0x2B),
+        );
+        p.image(
+            t.id(),
+            icon_rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        let fill = if selected || hovered {
+            theme.accent
+        } else {
+            Color32::from_rgb(0x23, 0x24, 0x2B)
+        };
+        p.rect_filled(icon_rect, CornerRadius::same(rounding), fill);
+        p.text(
+            icon_rect.center(),
+            Align2::CENTER_CENTER,
+            initials,
+            FontId::proportional(13.5),
+            if selected || hovered {
+                Color32::WHITE
+            } else {
+                theme.text_normal
+            },
+        );
+    }
+
+    if selected {
+        p.rect_stroke(
+            icon_rect.expand(1.5),
+            CornerRadius::same(rounding + 1),
+            Stroke::new(2.0_f32, theme.text_header),
+            egui::StrokeKind::Outside,
+        );
+    } else if unread {
+        p.circle_filled(
+            pos2(icon_rect.min.x + 4.0, icon_rect.min.y + 4.0),
+            3.5,
+            theme.text_header,
+        );
+    }
+
+    if mentions > 0 {
+        let label = if mentions > 99 {
+            "99+".to_string()
+        } else {
+            mentions.to_string()
+        };
+        let badge_w = (label.len() as f32 * 6.0 + 8.0).max(16.0);
+        let badge_rect = Rect::from_min_size(
+            pos2(icon_rect.max.x - badge_w + 2.0, icon_rect.max.y - 15.0),
+            vec2(badge_w, 15.0),
+        );
+        p.rect_filled(badge_rect, CornerRadius::same(7), theme.red);
+        p.text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(9.5),
             Color32::WHITE,
         );
     }
@@ -1599,7 +2086,18 @@ fn render_channel_row(
         );
     }
 
-    if hovered && prefetch_enabled && ch.is_text_like() && !state.messages.contains_key(&ch.id) {
+    if hovered
+        && prefetch_enabled
+        && ch.is_text_like()
+        && !state.messages.contains_key(&ch.id)
+        && !state.loading_channels.contains(&ch.id)
+        && !state.channel_errors.contains_key(&ch.id)
+        && state.loading_channels.is_empty()
+        && state
+            .last_prefetch_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))
+    {
+        state.last_prefetch_at = Some(Instant::now());
         actions.push(UiAction::PrefetchChannel(ch.id.clone()));
     }
 
@@ -1612,6 +2110,9 @@ fn render_channel_row(
             });
         } else {
             state.selected_channel_id = Some(ch.id.clone());
+            state
+                .last_channel_by_guild
+                .insert(guild_id.to_string(), ch.id.clone());
             state.main_view = MainView::Chat;
             state.scroll_to_bottom = true;
             actions.push(UiAction::SelectChannel {
@@ -2046,6 +2547,7 @@ fn render_chat_view<F>(
             let cid = ch.id.clone();
             let msgs = state.messages.get(&cid).cloned().unwrap_or_default();
             let is_loading = state.loading_channels.contains(&cid);
+            let channel_err = state.channel_errors.get(&cid).cloned();
             let hide_blocked = config.is_plugin_enabled("hide_blocked");
             let blocked: HashSet<String> = if hide_blocked {
                 state
@@ -2062,19 +2564,17 @@ fn render_chat_view<F>(
                 .map(|u| u.id.clone())
                 .unwrap_or_default();
 
-            let mut scroll = ScrollArea::vertical()
+            let wants_scroll_bottom = state.scroll_to_bottom;
+            state.scroll_to_bottom = false;
+
+            ScrollArea::vertical()
                 .id_salt(("bc_msg_scroll", &cid))
                 .auto_shrink([false, false])
-                .stick_to_bottom(true);
-            if state.scroll_to_bottom {
-                scroll = scroll.vertical_scroll_offset(f32::MAX);
-                state.scroll_to_bottom = false;
-            }
-
-            scroll.show(ui, |ui| {
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
                 ui.add_space(16.0);
 
-                // Channel intro hero + load older button
+                // Channel intro hero + load older / error retry banner
                 Frame::new()
                     .inner_margin(Margin::symmetric(18, 4))
                     .show(ui, |ui| {
@@ -2094,6 +2594,36 @@ fn render_chat_view<F>(
                                     .size(13.0)
                                     .color(theme.text_muted),
                             );
+                        } else if let Some(err) = &channel_err {
+                            Frame::new()
+                                .fill(theme.bg_secondary)
+                                .corner_radius(CornerRadius::same(8))
+                                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new("Unable to load messages")
+                                                .strong()
+                                                .size(14.5)
+                                                .color(theme.text_header),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(err)
+                                                .size(12.5)
+                                                .color(theme.text_muted),
+                                        );
+                                        ui.add_space(8.0);
+                                        if secondary_button(ui, "Retry", &theme).clicked() {
+                                            state.channel_errors.remove(&cid);
+                                            actions.push(UiAction::SelectChannel {
+                                                guild_id: state.selected_guild_id.clone(),
+                                                channel_id: cid.clone(),
+                                            });
+                                        }
+                                    });
+                                });
                         } else {
                             ui.label(
                                 RichText::new(format!("Welcome to {}!", ch.display_name()))
@@ -2141,6 +2671,9 @@ fn render_chat_view<F>(
                 }
 
                 ui.add_space(12.0);
+                if wants_scroll_bottom {
+                    ui.scroll_to_cursor(Some(Align::BOTTOM));
+                }
             });
         });
 }
@@ -2466,95 +2999,40 @@ fn render_message_row<F>(
                         }
                     }
 
-                    // Embeds (authentic Discord colored left accent stripe)
+                    // Rich Embeds (authentic Discord colored left accent stripe, thumbnails,
+                    // inline field columns, full images, markdown descriptions & footers)
                     for emb in &msg.embeds {
-                        let accent = emb.color.map(rgb_from_u32).unwrap_or(theme.accent);
-                        let emb_resp = Frame::new()
-                            .fill(theme.bg_secondary)
-                            .corner_radius(CornerRadius::same(6))
-                            .stroke(Stroke::new(1.0_f32, theme.border_subtle))
-                            .inner_margin(Margin {
-                                left: 14,
-                                right: 12,
-                                top: 10,
-                                bottom: 10,
-                            })
-                            .show(ui, |ui| {
-                                ui.set_max_width(440.0);
-                                ui.vertical(|ui| {
-                                    if let Some(a) = &emb.author_name {
-                                        ui.label(
-                                            RichText::new(a)
-                                                .strong()
-                                                .size(11.5)
-                                                .color(theme.text_muted),
-                                        );
-                                    }
-                                    if let Some(t) = &emb.title {
-                                        let resp = ui.label(
-                                            RichText::new(t).strong().size(13.5).color(
-                                                if emb.url.is_some() {
-                                                    theme.text_link
-                                                } else {
-                                                    theme.text_header
-                                                },
-                                            ),
-                                        );
-                                        if let Some(u) = &emb.url {
-                                            if resp
-                                                .interact(Sense::click())
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                actions.push(UiAction::OpenUrl(u.clone()));
-                                            }
-                                        }
-                                    }
-                                    if let Some(d) = &emb.description {
-                                        ui.label(
-                                            RichText::new(d)
-                                                .size(12.5)
-                                                .color(theme.text_normal),
-                                        );
-                                    }
-                                    for f in &emb.fields {
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new(&f.name)
-                                                .strong()
-                                                .size(11.5)
-                                                .color(theme.text_header),
-                                        );
-                                        ui.label(
-                                            RichText::new(&f.value)
-                                                .size(12.0)
-                                                .color(theme.text_normal),
-                                        );
-                                    }
-                                    if let Some(ft) = &emb.footer_text {
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new(ft)
-                                                .size(10.5)
-                                                .color(theme.text_muted),
-                                        );
-                                    }
-                                });
-                            });
-                        let stripe = Rect::from_min_size(
-                            emb_resp.response.rect.min,
-                            vec2(4.0, emb_resp.response.rect.height()),
+                        render_discord_embed(
+                            ui,
+                            emb,
+                            state,
+                            config,
+                            images,
+                            rt,
+                            on_image,
+                            actions,
                         );
-                        ui.painter().rect_filled(
-                            stripe,
-                            CornerRadius {
-                                nw: 6,
-                                sw: 6,
-                                ne: 0,
-                                se: 0,
-                            },
-                            accent,
-                        );
+                    }
+
+                    // Discord Components V1 & V2 (Containers, Sections, TextDisplays,
+                    // MediaGalleries, Thumbnails, Files, Separators, ActionRows, Buttons, Selects)
+                    if !msg.components.is_empty() {
+                        ui.add_space(2.0);
+                        for (c_idx, comp) in msg.components.iter().enumerate() {
+                            let scope_key = format!("{}_{c_idx}", msg.id);
+                            render_message_component(
+                                ui,
+                                comp,
+                                &scope_key,
+                                &msg.attachments,
+                                state,
+                                config,
+                                images,
+                                rt,
+                                on_image,
+                                actions,
+                            );
+                        }
                     }
 
                     // Interactive reaction pills
@@ -2692,6 +3170,855 @@ fn render_message_row<F>(
                         });
                     });
             });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_markdown_with_actions<F>(
+    ui: &mut Ui,
+    content: &str,
+    state: &mut BuffCordUiState,
+    config: &BuffCordConfig,
+    images: &mut ImageCache,
+    rt: &tokio::runtime::Handle,
+    on_image: &F,
+    actions: &mut Vec<UiAction>,
+) where
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
+{
+    if content.is_empty() {
+        return;
+    }
+    let theme = state.theme.clone();
+    let empty_channels: &[DiscordChannel] = &[];
+    let empty_roles: HashMap<String, DiscordRole> = HashMap::new();
+    let md_ctx = MarkdownContext {
+        users: &state.users,
+        channels: state
+            .current_guild()
+            .map(|g| g.channels.as_slice())
+            .unwrap_or(empty_channels),
+        roles: state
+            .current_guild()
+            .map(|g| &g.roles)
+            .unwrap_or(&empty_roles),
+        theme: &theme,
+        clear_urls: config.is_plugin_enabled("clear_urls"),
+        deleted: false,
+    };
+    if let Some(clk) = render_markdown(ui, content, &md_ctx, images, rt, on_image) {
+        match clk {
+            MarkdownClick::OpenUrl(u) => actions.push(UiAction::OpenUrl(u)),
+            MarkdownClick::OpenUserProfile(uid) => {
+                actions.push(UiAction::OpenUserProfile {
+                    user_id: uid,
+                    guild_id: state.selected_guild_id.clone(),
+                });
+            }
+            MarkdownClick::JumpChannel(cid) => {
+                state.selected_channel_id = Some(cid.clone());
+                state.scroll_to_bottom = true;
+                actions.push(UiAction::SelectChannel {
+                    guild_id: state.selected_guild_id.clone(),
+                    channel_id: cid,
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_discord_embed<F>(
+    ui: &mut Ui,
+    emb: &DiscordEmbed,
+    state: &mut BuffCordUiState,
+    config: &BuffCordConfig,
+    images: &mut ImageCache,
+    rt: &tokio::runtime::Handle,
+    on_image: &F,
+    actions: &mut Vec<UiAction>,
+) where
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
+{
+    let theme = state.theme.clone();
+    let accent = emb
+        .color
+        .filter(|&c| c != 0)
+        .map(rgb_from_u32)
+        .unwrap_or(theme.accent);
+    let max_w = (ui.available_width() - 24.0).clamp(240.0, 520.0);
+
+    let emb_resp = Frame::new()
+        .fill(theme.bg_secondary)
+        .corner_radius(CornerRadius::same(6))
+        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+        .inner_margin(Margin {
+            left: 14,
+            right: 12,
+            top: 10,
+            bottom: 10,
+        })
+        .show(ui, |ui| {
+            ui.set_max_width(max_w);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+
+                // Top header + content alongside optional right-aligned Thumbnail
+                ui.horizontal_top(|ui| {
+                    let has_thumb = emb.thumbnail_url.is_some();
+                    let body_w = if has_thumb {
+                        (max_w - 102.0).max(150.0)
+                    } else {
+                        max_w - 8.0
+                    };
+
+                    ui.allocate_ui_with_layout(
+                        vec2(body_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            if let Some(prov) = &emb.provider_name {
+                                ui.label(
+                                    RichText::new(prov).size(11.0).color(theme.text_muted),
+                                );
+                            }
+                            if let Some(a) = &emb.author_name {
+                                ui.horizontal_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if let Some(a_icon) = &emb.author_icon_url {
+                                        if let Some(tex) = images
+                                            .get_or_request(
+                                                a_icon,
+                                                ImageKind::Avatar,
+                                                rt,
+                                                on_image.clone(),
+                                            )
+                                            .cloned()
+                                        {
+                                            let (ir, _) = ui.allocate_exact_size(
+                                                vec2(18.0, 18.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().image(
+                                                tex.id(),
+                                                ir,
+                                                Rect::from_min_max(
+                                                    pos2(0.0, 0.0),
+                                                    pos2(1.0, 1.0),
+                                                ),
+                                                Color32::WHITE,
+                                            );
+                                        }
+                                    }
+                                    let a_resp = ui.label(
+                                        RichText::new(a)
+                                            .strong()
+                                            .size(12.0)
+                                            .color(theme.text_header),
+                                    );
+                                    if let Some(au) = &emb.author_url {
+                                        if a_resp
+                                            .interact(Sense::click())
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::OpenUrl(au.clone()));
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(t) = &emb.title {
+                                let resp = ui.label(
+                                    RichText::new(t).strong().size(14.0).color(
+                                        if emb.url.is_some() {
+                                            theme.text_link
+                                        } else {
+                                            theme.text_header
+                                        },
+                                    ),
+                                );
+                                if let Some(u) = &emb.url {
+                                    if resp
+                                        .interact(Sense::click())
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::OpenUrl(u.clone()));
+                                    }
+                                }
+                            }
+                            if let Some(d) = &emb.description {
+                                render_markdown_with_actions(
+                                    ui, d, state, config, images, rt, on_image, actions,
+                                );
+                            }
+                        },
+                    );
+
+                    if let Some(thumb_url) = &emb.thumbnail_url {
+                        ui.add_space(8.0);
+                        render_thumbnail_image(
+                            ui,
+                            thumb_url,
+                            80.0,
+                            None,
+                            images,
+                            rt,
+                            on_image,
+                            actions,
+                            &theme,
+                        );
+                    }
+                });
+
+                // Embed Fields (real inline multi-column rows up to 3 columns wide!)
+                if !emb.fields.is_empty() {
+                    ui.add_space(4.0);
+                    let mut idx = 0;
+                    while idx < emb.fields.len() {
+                        if emb.fields[idx].inline {
+                            let start = idx;
+                            while idx < emb.fields.len()
+                                && emb.fields[idx].inline
+                                && (idx - start) < 3
+                            {
+                                idx += 1;
+                            }
+                            let row_fields = &emb.fields[start..idx];
+                            let col_w = ((max_w - 28.0) / row_fields.len() as f32).max(90.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                for f in row_fields {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(col_w, 0.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(&f.name)
+                                                    .strong()
+                                                    .size(12.0)
+                                                    .color(theme.text_header),
+                                            );
+                                            render_markdown_with_actions(
+                                                ui, &f.value, state, config, images, rt, on_image,
+                                                actions,
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+                            ui.add_space(3.0);
+                        } else {
+                            let f = &emb.fields[idx];
+                            ui.label(
+                                RichText::new(&f.name)
+                                    .strong()
+                                    .size(12.0)
+                                    .color(theme.text_header),
+                            );
+                            render_markdown_with_actions(
+                                ui, &f.value, state, config, images, rt, on_image, actions,
+                            );
+                            ui.add_space(3.0);
+                            idx += 1;
+                        }
+                    }
+                }
+
+                // Full-width Embed Image
+                if let Some(img_url) = &emb.image_url {
+                    ui.add_space(4.0);
+                    if let Some(tex) = images
+                        .get_or_request(img_url, ImageKind::Attachment, rt, on_image.clone())
+                        .cloned()
+                    {
+                        let sz = tex.size_vec2();
+                        let img_max_w = (max_w - 16.0).clamp(160.0, 460.0);
+                        let scale =
+                            (img_max_w / sz.x.max(1.0)).min(280.0 / sz.y.max(1.0)).min(1.0);
+                        let disp = sz * scale;
+                        let (ir, iresp) = ui.allocate_exact_size(disp, Sense::click());
+                        ui.painter().image(
+                            tex.id(),
+                            ir,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        if iresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            actions.push(UiAction::OpenUrl(img_url.clone()));
+                        }
+                    }
+                }
+
+                // Footer + Timestamp
+                if emb.footer_text.is_some() || emb.timestamp.is_some() {
+                    ui.add_space(4.0);
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if let Some(fi) = &emb.footer_icon_url {
+                            if let Some(tex) = images
+                                .get_or_request(fi, ImageKind::Avatar, rt, on_image.clone())
+                                .cloned()
+                            {
+                                let (ir, _) =
+                                    ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                                ui.painter().image(
+                                    tex.id(),
+                                    ir,
+                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                        }
+                        let mut footer_line = emb.footer_text.clone().unwrap_or_default();
+                        if let Some(ts) = &emb.timestamp {
+                            let formatted = format_message_timestamp(ts);
+                            if !footer_line.is_empty() {
+                                footer_line.push_str("  •  ");
+                            }
+                            footer_line.push_str(&formatted);
+                        }
+                        ui.label(
+                            RichText::new(footer_line)
+                                .size(11.0)
+                                .color(theme.text_muted),
+                        );
+                    });
+                }
+            });
+        });
+
+    let stripe = Rect::from_min_size(
+        emb_resp.response.rect.min,
+        vec2(4.0, emb_resp.response.rect.height()),
+    );
+    ui.painter().rect_filled(
+        stripe,
+        CornerRadius {
+            nw: 6,
+            sw: 6,
+            ne: 0,
+            se: 0,
+        },
+        accent,
+    );
+    ui.add_space(3.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_thumbnail_image<F>(
+    ui: &mut Ui,
+    url: &str,
+    size: f32,
+    alt: Option<&str>,
+    images: &mut ImageCache,
+    rt: &tokio::runtime::Handle,
+    on_image: &F,
+    actions: &mut Vec<UiAction>,
+    theme: &BuffCordTheme,
+) where
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
+{
+    if url.is_empty() {
+        return;
+    }
+    if let Some(tex) = images
+        .get_or_request(url, ImageKind::Attachment, rt, on_image.clone())
+        .cloned()
+    {
+        let (ir, iresp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+        ui.painter()
+            .rect_filled(ir, CornerRadius::same(8), theme.bg_tertiary);
+        ui.painter().image(
+            tex.id(),
+            ir,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let iresp = iresp.on_hover_cursor(CursorIcon::PointingHand);
+        let iresp = if let Some(desc) = alt {
+            iresp.on_hover_text(desc)
+        } else {
+            iresp
+        };
+        if iresp.clicked() {
+            actions.push(UiAction::OpenUrl(url.to_string()));
+        }
+    } else {
+        let (ir, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+        ui.painter()
+            .rect_filled(ir, CornerRadius::same(8), theme.bg_tertiary);
+        ui.painter().text(
+            ir.center(),
+            Align2::CENTER_CENTER,
+            "...",
+            FontId::proportional(11.0),
+            theme.text_muted,
+        );
+    }
+}
+
+fn resolve_component_media_url(raw_url: &str, attachments: &[DiscordAttachment]) -> String {
+    if let Some(fname) = raw_url.strip_prefix("attachment://") {
+        if let Some(att) = attachments.iter().find(|a| a.filename == fname) {
+            if !att.proxy_url.is_empty() {
+                return att.proxy_url.clone();
+            }
+            return att.url.clone();
+        }
+    }
+    raw_url.to_string()
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_message_component<F>(
+    ui: &mut Ui,
+    comp: &MessageComponent,
+    scope_key: &str,
+    attachments: &[DiscordAttachment],
+    state: &mut BuffCordUiState,
+    config: &BuffCordConfig,
+    images: &mut ImageCache,
+    rt: &tokio::runtime::Handle,
+    on_image: &F,
+    actions: &mut Vec<UiAction>,
+) where
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
+{
+    let theme = state.theme.clone();
+    let max_w = (ui.available_width() - 16.0).clamp(220.0, 560.0);
+
+    match comp {
+        MessageComponent::Container {
+            components,
+            accent_color,
+            spoiler,
+        } => {
+            let revealed = !*spoiler || state.revealed_spoilers.contains(scope_key);
+            if !revealed {
+                if secondary_button(ui, "Spoiler container — click to reveal", &theme).clicked() {
+                    state.revealed_spoilers.insert(scope_key.to_string());
+                }
+                ui.add_space(4.0);
+                return;
+            }
+            let left_pad = if accent_color.is_some() { 14 } else { 12 };
+            let card_resp = Frame::new()
+                .fill(Color32::from_rgb(0x20, 0x22, 0x2A))
+                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                .inner_margin(Margin {
+                    left: left_pad,
+                    right: 12,
+                    top: 10,
+                    bottom: 10,
+                })
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        for (idx, child) in components.iter().enumerate() {
+                            let child_key = format!("{scope_key}_c{idx}");
+                            render_message_component(
+                                ui,
+                                child,
+                                &child_key,
+                                attachments,
+                                state,
+                                config,
+                                images,
+                                rt,
+                                on_image,
+                                actions,
+                            );
+                        }
+                    });
+                });
+            if let Some(col_u32) = accent_color {
+                let stripe = Rect::from_min_size(
+                    card_resp.response.rect.min,
+                    vec2(4.0, card_resp.response.rect.height()),
+                );
+                ui.painter().rect_filled(
+                    stripe,
+                    CornerRadius {
+                        nw: 8,
+                        sw: 8,
+                        ne: 0,
+                        se: 0,
+                    },
+                    rgb_from_u32(*col_u32),
+                );
+            }
+            ui.add_space(4.0);
+        }
+
+        MessageComponent::Section {
+            components,
+            accessory,
+        } => {
+            let has_acc = accessory.is_some();
+            let acc_w = match accessory.as_deref() {
+                Some(MessageComponent::Thumbnail { .. }) => 92.0,
+                Some(MessageComponent::Button { .. }) => 126.0,
+                _ => 0.0,
+            };
+            let text_w = if has_acc {
+                (max_w - acc_w - 10.0).max(140.0)
+            } else {
+                max_w
+            };
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.allocate_ui_with_layout(
+                    vec2(text_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for (idx, child) in components.iter().enumerate() {
+                            let child_key = format!("{scope_key}_s{idx}");
+                            render_message_component(
+                                ui,
+                                child,
+                                &child_key,
+                                attachments,
+                                state,
+                                config,
+                                images,
+                                rt,
+                                on_image,
+                                actions,
+                            );
+                        }
+                    },
+                );
+                if let Some(acc) = accessory {
+                    let acc_key = format!("{scope_key}_acc");
+                    render_message_component(
+                        ui,
+                        acc,
+                        &acc_key,
+                        attachments,
+                        state,
+                        config,
+                        images,
+                        rt,
+                        on_image,
+                        actions,
+                    );
+                }
+            });
+        }
+
+        MessageComponent::TextDisplay { content } => {
+            render_markdown_with_actions(
+                ui, content, state, config, images, rt, on_image, actions,
+            );
+        }
+
+        MessageComponent::Thumbnail {
+            media,
+            description,
+            spoiler,
+        } => {
+            let revealed = !*spoiler || state.revealed_spoilers.contains(scope_key);
+            if !revealed {
+                let (r, resp) = ui.allocate_exact_size(vec2(80.0, 80.0), Sense::click());
+                ui.painter()
+                    .rect_filled(r, CornerRadius::same(8), theme.bg_tertiary);
+                ui.painter().text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    "SPOILER",
+                    FontId::proportional(10.0),
+                    theme.text_header,
+                );
+                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    state.revealed_spoilers.insert(scope_key.to_string());
+                }
+            } else {
+                let url = resolve_component_media_url(media.best_url(), attachments);
+                render_thumbnail_image(
+                    ui,
+                    &url,
+                    80.0,
+                    description.as_deref(),
+                    images,
+                    rt,
+                    on_image,
+                    actions,
+                    &theme,
+                );
+            }
+        }
+
+        MessageComponent::MediaGallery { items } => {
+            if items.is_empty() {
+                return;
+            }
+            let cols = match items.len() {
+                1 => 1usize,
+                2 | 4 => 2usize,
+                _ => 3usize,
+            };
+            let cell_w = ((max_w - (cols.saturating_sub(1) as f32) * 6.0) / cols as f32)
+                .clamp(110.0, if cols == 1 { 420.0 } else { 220.0 });
+
+            for (row_idx, row_items) in items.chunks(cols).enumerate() {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (col_idx, item) in row_items.iter().enumerate() {
+                        let item_key = format!("{scope_key}_g{row_idx}_{col_idx}");
+                        let revealed =
+                            !item.spoiler || state.revealed_spoilers.contains(&item_key);
+                        let url = resolve_component_media_url(item.media.best_url(), attachments);
+
+                        if !revealed {
+                            let (r, resp) =
+                                ui.allocate_exact_size(vec2(cell_w, 120.0), Sense::click());
+                            ui.painter()
+                                .rect_filled(r, CornerRadius::same(8), theme.bg_tertiary);
+                            ui.painter().text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                "SPOILER — click to view",
+                                FontId::proportional(11.0),
+                                theme.text_header,
+                            );
+                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                state.revealed_spoilers.insert(item_key);
+                            }
+                        } else if let Some(tex) = images
+                            .get_or_request(&url, ImageKind::Attachment, rt, on_image.clone())
+                            .cloned()
+                        {
+                            let sz = tex.size_vec2();
+                            let max_h = if cols == 1 { 280.0 } else { 170.0 };
+                            let scale =
+                                (cell_w / sz.x.max(1.0)).min(max_h / sz.y.max(1.0)).min(1.0);
+                            let disp = sz * scale;
+                            let (ir, iresp) = ui.allocate_exact_size(disp, Sense::click());
+                            ui.painter().image(
+                                tex.id(),
+                                ir,
+                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                            let iresp = iresp.on_hover_cursor(CursorIcon::PointingHand);
+                            let iresp = if let Some(desc) = &item.description {
+                                iresp.on_hover_text(desc)
+                            } else {
+                                iresp
+                            };
+                            if iresp.clicked() {
+                                actions.push(UiAction::OpenUrl(url));
+                            }
+                        } else {
+                            let (r, _) =
+                                ui.allocate_exact_size(vec2(cell_w, 96.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(r, CornerRadius::same(8), theme.bg_tertiary);
+                            ui.painter().text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                "Loading media...",
+                                FontId::proportional(11.0),
+                                theme.text_muted,
+                            );
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        }
+
+        MessageComponent::File {
+            file,
+            name,
+            size,
+            spoiler,
+        } => {
+            let revealed = !*spoiler || state.revealed_spoilers.contains(scope_key);
+            if !revealed {
+                if secondary_button(ui, "Spoiler file — click to reveal", &theme).clicked() {
+                    state.revealed_spoilers.insert(scope_key.to_string());
+                }
+                return;
+            }
+            let url = resolve_component_media_url(file.best_url(), attachments);
+            let display_name = name.clone().unwrap_or_else(|| {
+                file.url
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("attachment")
+                    .to_string()
+            });
+            Frame::new()
+                .fill(theme.bg_secondary)
+                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                        paint_icon(ui.painter(), ir, VectorIcon::Paperclip, theme.text_link);
+                        if ui
+                            .link(
+                                RichText::new(&display_name)
+                                    .strong()
+                                    .size(12.5)
+                                    .color(theme.text_link),
+                            )
+                            .clicked()
+                            && !url.is_empty()
+                        {
+                            actions.push(UiAction::OpenUrl(url));
+                        }
+                        if let Some(sz) = size {
+                            ui.label(
+                                RichText::new(format!("({})", format_file_size(*sz)))
+                                    .size(11.0)
+                                    .color(theme.text_muted),
+                            );
+                        }
+                    });
+                });
+        }
+
+        MessageComponent::Separator { divider, spacing } => {
+            let pad = if *spacing >= 2 { 10.0 } else { 4.0 };
+            ui.add_space(pad);
+            if *divider {
+                hairline_h(ui, theme.border_subtle);
+            }
+            ui.add_space(pad);
+        }
+
+        MessageComponent::ActionRow { components } => {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for (idx, child) in components.iter().enumerate() {
+                    let child_key = format!("{scope_key}_r{idx}");
+                    render_message_component(
+                        ui,
+                        child,
+                        &child_key,
+                        attachments,
+                        state,
+                        config,
+                        images,
+                        rt,
+                        on_image,
+                        actions,
+                    );
+                }
+            });
+        }
+
+        MessageComponent::Button {
+            style,
+            label,
+            emoji_name,
+            url,
+            disabled,
+        } => {
+            let mut text = String::new();
+            if let Some(em) = emoji_name {
+                text.push_str(em);
+                if label.is_some() {
+                    text.push(' ');
+                }
+            }
+            if let Some(lbl) = label {
+                text.push_str(lbl);
+            }
+            if text.is_empty() {
+                text.push_str("Button");
+            }
+            if *style == 5 {
+                text.push_str(" ↗");
+            }
+
+            let (base_bg, hover_bg, fg) = match style {
+                1 | 6 => (theme.accent, theme.accent_hover, Color32::WHITE),
+                3 => (theme.green, Color32::from_rgb(0x1E, 0x7A, 0x45), Color32::WHITE),
+                4 => (theme.red, Color32::from_rgb(0xBA, 0x2F, 0x33), Color32::WHITE),
+                _ => (
+                    Color32::from_rgb(0x36, 0x38, 0x44),
+                    Color32::from_rgb(0x45, 0x48, 0x56),
+                    theme.text_header,
+                ),
+            };
+            let bg = if *disabled {
+                Color32::from_rgba_unmultiplied(base_bg.r(), base_bg.g(), base_bg.b(), 110)
+            } else {
+                base_bg
+            };
+            let w = (text.chars().count() as f32 * 7.6 + 24.0).clamp(64.0, 260.0);
+            let resp = styled_button_sized(
+                ui,
+                &text,
+                vec2(w, 30.0),
+                bg,
+                if *disabled { bg } else { hover_bg },
+                fg,
+                None,
+                12.5,
+            );
+            if !*disabled && resp.clicked() {
+                if let Some(u) = url {
+                    actions.push(UiAction::OpenUrl(u.clone()));
+                } else {
+                    state.notify_banner("Bot interactive buttons require Discord interaction API");
+                }
+            }
+        }
+
+        MessageComponent::SelectMenu {
+            placeholder,
+            options,
+            disabled,
+        } => {
+            let default_lbl = options
+                .iter()
+                .find(|o| o.default)
+                .map(|o| o.label.as_str());
+            let label = default_lbl
+                .or(placeholder.as_deref())
+                .unwrap_or("Select an option");
+            let suffix = if !options.is_empty() {
+                format!(" ({} options)  ▾", options.len())
+            } else {
+                "  ▾".to_string()
+            };
+            Frame::new()
+                .fill(theme.bg_tertiary)
+                .corner_radius(CornerRadius::same(6))
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(220.0_f32.min(max_w));
+                    ui.label(
+                        RichText::new(format!("{label}{suffix}"))
+                            .size(12.5)
+                            .color(if *disabled {
+                                theme.text_muted
+                            } else {
+                                theme.text_normal
+                            }),
+                    );
+                });
+        }
     }
 }
 
@@ -3871,7 +5198,7 @@ fn render_settings_accounts(
     }
     ui.add_space(6.0);
     ui.label(
-        RichText::new("Tip: Hold Ctrl + Shift + Alt to transform the Add Account button into a full Factory Reset.")
+        RichText::new("Factory Reset: Press Ctrl + Alt + Shift + F anywhere (or hold Ctrl + Shift + Alt and click Add Account).")
             .size(11.5)
             .color(theme.text_muted),
     );
@@ -4035,7 +5362,7 @@ fn render_settings_about(ui: &mut Ui, state: &BuffCordUiState, actions: &mut Vec
                     "Networking: Native Rust Discord Gateway v9 (zlib-stream) + REST v9 over rustls",
                     "Security: Windows DPAPI encrypted local multi-account token vault",
                     "Calls: Zero-idle on-demand WebView2 voice/video/screen-share popup (destroyed on exit)",
-                    "Factory Reset: Hold Ctrl + Shift + Alt and click Add Account anywhere in BuffCord",
+                    "Factory Reset: Press Ctrl + Alt + Shift + F anywhere in BuffCord (or hold Ctrl + Shift + Alt + click Add Account)",
                 ] {
                     ui.label(RichText::new(line).size(12.5).color(theme.text_normal));
                     ui.add_space(3.0);
