@@ -494,16 +494,12 @@ fn render_top_bar<F>(
         ui.add_space(4.0);
 
         // Account Switcher trigger
-        let active_name = state
+        let active_name: String = state
             .self_user
             .as_ref()
-            .map(DiscordUser::display_name)
-            .or_else(|| {
-                accounts
-                    .active_account()
-                    .map(|a| a.display_name.as_str())
-            })
-            .unwrap_or("Account");
+            .map(|u| u.display_name().to_string())
+            .or_else(|| accounts.active_account().map(crate::accounts::AccountEntry::display_name))
+            .unwrap_or_else(|| "Account".to_string());
 
         let av_tex = state
             .self_user
@@ -529,7 +525,7 @@ fn render_top_bar<F>(
                 ui.horizontal(|ui| {
                     let _ = paint_avatar(ui, 18.0, av_tex, seed, &init, None, theme);
                     ui.label(
-                        RichText::new(active_name)
+                        RichText::new(&active_name)
                             .size(12.5)
                             .strong()
                             .color(theme.text_header),

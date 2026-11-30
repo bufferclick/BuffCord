@@ -298,14 +298,14 @@ where
     clicked
 }
 
-fn tokenize_inline(input: &str) -> Vec<InlineToken<'_>> {
-    let mut out = Vec::new();
+fn tokenize_inline<'a>(input: &'a str) -> Vec<InlineToken<'a>> {
+    let mut out: Vec<InlineToken<'a>> = Vec::new();
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut plain_start = 0usize;
 
-    let flush_plain = |out: &mut Vec<InlineToken<'_>>, start: usize, end: usize| {
+    let flush_plain = |out: &mut Vec<InlineToken<'a>>, start: usize, end: usize| {
         if end > start {
             out.push(InlineToken::Plain(&input[start..end]));
         }

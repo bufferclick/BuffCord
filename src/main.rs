@@ -362,9 +362,9 @@ fn main() {
     let id_quit = mi_quit.id().0.clone();
 
     let menu_proxy = proxy.clone();
-    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+    MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
         let _ = menu_proxy.send_event(AppEvent::TrayMenu(ev.id.0));
-    }));
+    })));
     let tray_proxy = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
         if let TrayIconEvent::Click {
@@ -1245,7 +1245,7 @@ fn handle_gateway_event(
             let mut rs = ReadStateTracker::default();
             for (cid, (last_id, mentions)) in snap.read_states {
                 if let Some(lid) = last_id {
-                    rs.last_read_msg.insert(cid.clone(), lid);
+                    rs.last_read_id.insert(cid.clone(), lid);
                 }
                 if mentions > 0 {
                     rs.mention_counts.insert(cid.clone(), mentions);
