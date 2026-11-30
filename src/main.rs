@@ -57,12 +57,9 @@ use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::keyboard::{KeyCode, ModifiersState};
-use tao::window::{Icon as WindowIcon, Window, WindowBuilder, WindowId};
+use tao::window::{Window, WindowBuilder, WindowId};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{
-    Icon as TrayIconImg, MouseButton as TrayMouseButton, MouseButtonState, TrayIconBuilder,
-    TrayIconEvent,
-};
+use tray_icon::{MouseButton as TrayMouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use ui::{render_app, BuffCordUiState, LoginTab, MainView, UiAction, CALL_INJECT_JS};
 use wry::{WebContext, WebView, WebViewBuilder};
 
@@ -179,7 +176,7 @@ fn spawn_popup_webview(
     token: Option<&str>,
     kind: PopupKind,
 ) -> Option<PopupWebView> {
-    let win_icon = WindowIcon::from_rgba(icon::generate_rgba(64), 64, 64).ok();
+    let win_icon = icon::window_icon();
     let window = WindowBuilder::new()
         .with_title(title)
         .with_inner_size(LogicalSize::new(980.0, 680.0))
@@ -318,7 +315,7 @@ fn main() {
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let win_icon = WindowIcon::from_rgba(icon::generate_rgba(64), 64, 64).ok();
+    let win_icon = icon::window_icon();
     let main_window = WindowBuilder::new()
         .with_title("BuffCord")
         .with_inner_size(LogicalSize::new(
@@ -349,16 +346,14 @@ fn main() {
         &mi_quit,
     ]);
 
-    let tray_icon = TrayIconImg::from_rgba(icon::generate_rgba(32), 32, 32)
-        .ok()
-        .and_then(|ico| {
-            TrayIconBuilder::new()
-                .with_menu(Box::new(tray_menu))
-                .with_tooltip("BuffCord - Pure-Rust Discord Client")
-                .with_icon(ico)
-                .build()
-                .ok()
-        });
+    let tray_icon = icon::tray_icon(false).and_then(|ico| {
+        TrayIconBuilder::new()
+            .with_menu(Box::new(tray_menu))
+            .with_tooltip("BuffCord - Pure-Rust Discord Client")
+            .with_icon(ico)
+            .build()
+            .ok()
+    });
 
     let id_open = mi_open.id().0.clone();
     let id_strip = mi_strip.id().0.clone();

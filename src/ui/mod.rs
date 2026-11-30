@@ -1805,7 +1805,7 @@ fn render_chat_panel<F>(
                                         Frame::NONE
                                             .fill(theme.bg_secondary)
                                             .corner_radius(CornerRadius::same(5))
-                                            .stroke(Stroke::new(1.0, theme.border_subtle))
+                                            .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                                             .inner_margin(Margin::symmetric(10, 8))
                                             .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
@@ -1892,9 +1892,9 @@ fn render_chat_panel<F>(
                                                     theme.bg_secondary
                                                 };
                                                 let stroke = if react.me {
-                                                    Stroke::new(1.0, theme.accent)
+                                                    Stroke::new(1.0_f32, theme.accent)
                                                 } else {
-                                                    Stroke::new(1.0, theme.border_subtle)
+                                                    Stroke::new(1.0_f32, theme.border_subtle)
                                                 };
                                                 let r = Frame::NONE
                                                     .fill(fill)
@@ -2267,7 +2267,7 @@ fn render_profile_card<F>(
         .frame(
             Frame::NONE
                 .fill(theme.bg_floating)
-                .stroke(Stroke::new(1.0, theme.border_subtle))
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                 .corner_radius(CornerRadius::same(10)),
         )
         .show(ctx, |ui| {
@@ -2488,7 +2488,7 @@ fn render_profile_card<F>(
                                     };
                                     Frame::NONE
                                         .fill(theme.bg_secondary)
-                                        .stroke(Stroke::new(1.0, theme.border_subtle))
+                                        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                                         .corner_radius(CornerRadius::same(4))
                                         .inner_margin(Margin::symmetric(6, 2))
                                         .show(ui, |ui| {
@@ -2729,7 +2729,7 @@ fn render_quests_panel(
             for q in &state.quests {
                 Frame::NONE
                     .fill(theme.bg_secondary)
-                    .stroke(Stroke::new(1.0, theme.border_subtle))
+                    .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
@@ -2775,7 +2775,7 @@ fn render_account_menu(
         .show(ctx, |ui| {
             Frame::NONE
                 .fill(theme.bg_floating)
-                .stroke(Stroke::new(1.0, theme.border_subtle))
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
@@ -2833,7 +2833,7 @@ fn render_status_menu(
         .frame(
             Frame::NONE
                 .fill(theme.bg_floating)
-                .stroke(Stroke::new(1.0, theme.border_subtle))
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(8)),
         )
@@ -2973,7 +2973,7 @@ fn render_settings_modal(
         .frame(
             Frame::NONE
                 .fill(theme.bg_primary)
-                .stroke(Stroke::new(1.0, theme.border_subtle))
+                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                 .corner_radius(CornerRadius::same(8)),
         )
         .show(ctx, |ui| {
@@ -3399,7 +3399,7 @@ fn render_login_screen(
                 ui.add_space(36.0);
                 Frame::NONE
                     .fill(theme.bg_primary)
-                    .stroke(Stroke::new(1.0, theme.border_subtle))
+                    .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(26))
                     .show(ui, |ui| {

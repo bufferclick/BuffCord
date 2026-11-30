@@ -359,19 +359,19 @@ impl BuffCordTheme {
             self.accent.b(),
             120,
         );
-        visuals.selection.stroke = egui::Stroke::new(1.0, self.text_header);
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, self.text_header);
         visuals.widgets.noninteractive.bg_fill = self.bg_secondary;
-        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, self.text_normal);
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, self.border_subtle);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, self.text_normal);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, self.border_subtle);
         visuals.widgets.inactive.bg_fill = self.bg_composer;
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, self.text_normal);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, self.text_normal);
         visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
         visuals.widgets.hovered.bg_fill = self.bg_modifier_hover;
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, self.text_header);
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, self.border_subtle);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, self.text_header);
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, self.border_subtle);
         visuals.widgets.active.bg_fill = self.bg_modifier_selected;
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, self.text_header);
-        visuals.window_stroke = egui::Stroke::new(1.0, self.border_subtle);
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, self.text_header);
+        visuals.window_stroke = egui::Stroke::new(1.0_f32, self.border_subtle);
         visuals.window_corner_radius = egui::CornerRadius::same(self.corner_radius as u8);
         visuals.popup_shadow = egui::Shadow {
             offset: [0, 8],

@@ -91,7 +91,7 @@ where
 fn render_code_block(ui: &mut Ui, code: &str, theme: &BuffCordTheme) {
     Frame::NONE
         .fill(theme.bg_tertiary)
-        .stroke(Stroke::new(1.0, theme.border_subtle))
+        .stroke(Stroke::new(1.0_f32, theme.border_subtle))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {

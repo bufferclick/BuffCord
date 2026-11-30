@@ -6,7 +6,8 @@
 //! - Instant <15ms startup and <0.5ms resume from Game Mode strip.
 //! - Sub-4ms frame times (144+ FPS when active, 0% CPU & 0% GPU when idle).
 
-use egui::epaint::{ClippedPrimitive, ImageData, Mesh, Primitive, TextureId, TexturesDelta};
+use egui::epaint::{ClippedPrimitive, ImageData, Mesh, Primitive, TextureId};
+use egui::TexturesDelta;
 use std::collections::HashMap;
 
 struct Texture {
