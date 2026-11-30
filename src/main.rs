@@ -32,8 +32,8 @@ use discord::gateway::{spawn_gateway, GatewayEvent, GatewayHandle, PingNotificat
 use discord::images::{DecodedImage, ImageCache};
 use discord::remote_auth::{spawn_qr_login, RemoteAuthEvent, RemoteAuthHandle};
 use discord::{
-    DiscordChannel, DiscordMessage, DiscordProfile, DiscordQuest, DiscordUser, DiskStateCache,
-    ReadStateTracker,
+    DiscordChannel, DiscordGuild, DiscordMessage, DiscordProfile, DiscordQuest, DiscordUser,
+    DiskStateCache, ReadStateTracker, Relationship,
 };
 use egui::{
     pos2, vec2, Event as EguiEvent, FontData, FontDefinitions, FontFamily, Key as EguiKey,
@@ -69,6 +69,16 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// All async background events delivered directly to the main `tao` event loop.
 enum AppEvent {
     Gateway(GatewayEvent),
+    RestHydrated {
+        self_user: Option<DiscordUser>,
+        guilds: Option<Vec<DiscordGuild>>,
+        dm_channels: Option<Vec<DiscordChannel>>,
+        relationships: Option<Vec<Relationship>>,
+    },
+    GuildChannelsLoaded {
+        guild_id: String,
+        channels: Vec<DiscordChannel>,
+    },
     RemoteAuth(RemoteAuthEvent),
     ImageReady(DecodedImage),
     MessagesLoaded {
@@ -426,6 +436,7 @@ fn main() {
             old.stop();
         }
         ui_st.gateway_status = "Connecting...".to_string();
+        spawn_rest_hydration(rt_h, px, tok.to_string());
         let ev_px = px.clone();
         *gw_slot = Some(spawn_gateway(rt_h, tok.to_string(), aoe, move |ev| {
             let _ = ev_px.send_event(AppEvent::Gateway(ev));
@@ -797,6 +808,104 @@ fn main() {
                         &rt_handle,
                         &proxy,
                     );
+                    if !stripped_game_mode {
+                        needs_redraw = true;
+                    }
+                }
+                AppEvent::RestHydrated {
+                    self_user,
+                    guilds,
+                    dm_channels,
+                    relationships,
+                } => {
+                    if let Some(u) = self_user {
+                        ui_state.users.insert(u.id.clone(), u.clone());
+                        if ui_state.self_user.is_none() {
+                            ui_state.edit_display_name = u.display_name().to_string();
+                        }
+                        ui_state.self_user = Some(u);
+                    }
+                    if let Some(gs) = guilds.filter(|g| !g.is_empty()) {
+                        if ui_state.guilds.is_empty() {
+                            ui_state.guilds = gs;
+                        }
+                    }
+                    if let Some(dms) = dm_channels {
+                        for dm in &dms {
+                            for r in &dm.recipients {
+                                ui_state.users.insert(r.id.clone(), r.clone());
+                            }
+                        }
+                        if ui_state.dm_channels.is_empty() && !dms.is_empty() {
+                            ui_state.dm_channels = dms;
+                        }
+                    }
+                    if let Some(rels) = relationships {
+                        for r in &rels {
+                            ui_state.users.insert(r.user.id.clone(), r.user.clone());
+                        }
+                        if ui_state.relationships.is_empty() && !rels.is_empty() {
+                            ui_state.relationships = rels;
+                        }
+                    }
+                    if let (None, Some(dm)) =
+                        (&ui_state.selected_channel_id, ui_state.dm_channels.first())
+                    {
+                        let cid = dm.id.clone();
+                        ui_state.selected_guild_id = None;
+                        ui_state.selected_channel_id = Some(cid.clone());
+                        if let Some(tok) = current_token.clone() {
+                            let self_uid = ui_state
+                                .self_user
+                                .as_ref()
+                                .map(|u| u.id.clone())
+                                .unwrap_or_default();
+                            fetch_channel_messages(
+                                &rt_handle,
+                                &proxy,
+                                tok,
+                                cid,
+                                None,
+                                false,
+                                self_uid,
+                            );
+                        }
+                    }
+                    if !stripped_game_mode {
+                        needs_redraw = true;
+                    }
+                }
+                AppEvent::GuildChannelsLoaded { guild_id, channels } => {
+                    if let Some(g) = ui_state.guilds.iter_mut().find(|g| g.id == guild_id) {
+                        if g.channels.is_empty() && !channels.is_empty() {
+                            g.channels = channels;
+                        }
+                        let need_select = ui_state.selected_guild_id.as_deref()
+                            == Some(guild_id.as_str())
+                            && ui_state.selected_channel_id.is_none();
+                        if need_select {
+                            if let Some(ch) = g.channels.iter().find(|c| c.is_text_like()) {
+                                let cid = ch.id.clone();
+                                ui_state.selected_channel_id = Some(cid.clone());
+                                if let Some(tok) = current_token.clone() {
+                                    let self_uid = ui_state
+                                        .self_user
+                                        .as_ref()
+                                        .map(|u| u.id.clone())
+                                        .unwrap_or_default();
+                                    fetch_channel_messages(
+                                        &rt_handle,
+                                        &proxy,
+                                        tok,
+                                        cid,
+                                        None,
+                                        false,
+                                        self_uid,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if !stripped_game_mode {
                         needs_redraw = true;
                     }
@@ -1173,6 +1282,28 @@ fn main() {
                 *control_flow = ControlFlow::WaitUntil(next_repaint_at);
             }
         }
+    });
+}
+
+fn spawn_rest_hydration(
+    rt: &tokio::runtime::Handle,
+    proxy: &EventLoopProxy<AppEvent>,
+    token: String,
+) {
+    let px = proxy.clone();
+    rt.spawn(async move {
+        let (me, guilds, dms, rels) = tokio::join!(
+            api::fetch_me(&token),
+            api::fetch_guilds(&token),
+            api::fetch_dm_channels(&token),
+            api::fetch_relationships(&token),
+        );
+        let _ = px.send_event(AppEvent::RestHydrated {
+            self_user: me.ok(),
+            guilds: guilds.ok(),
+            dm_channels: dms.ok(),
+            relationships: rels.ok(),
+        });
     });
 }
 
@@ -1664,6 +1795,7 @@ fn execute_ui_action(
                         old.stop();
                     }
                     ui.gateway_status = "Switching account...".to_string();
+                    spawn_rest_hydration(rt, proxy, tok.clone());
                     let px = proxy.clone();
                     *gateway = Some(spawn_gateway(
                         rt,
@@ -1715,6 +1847,16 @@ fn execute_ui_action(
                     ui.messages.clear();
                     ui.show_login = true;
                 }
+            }
+        }
+        UiAction::FetchGuildChannels(guild_id) => {
+            if let Some(tok) = current_token.clone() {
+                let px = proxy.clone();
+                rt.spawn(async move {
+                    if let Ok(channels) = api::fetch_guild_channels(&tok, &guild_id).await {
+                        let _ = px.send_event(AppEvent::GuildChannelsLoaded { guild_id, channels });
+                    }
+                });
             }
         }
         UiAction::SelectChannel {

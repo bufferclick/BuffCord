@@ -54,31 +54,32 @@ pub struct BuffCordTheme {
 }
 
 impl Default for BuffCordTheme {
+    /// Modern Discord Visual Refresh Dark (Ash / Onyx) palette.
     fn default() -> Self {
         Self {
-            bg_tertiary: Color32::from_rgb(0x1E, 0x1F, 0x22),
-            bg_secondary: Color32::from_rgb(0x2B, 0x2D, 0x31),
-            bg_user_panel: Color32::from_rgb(0x23, 0x24, 0x28),
-            bg_primary: Color32::from_rgb(0x31, 0x33, 0x38),
-            bg_floating: Color32::from_rgb(0x11, 0x12, 0x14),
-            bg_composer: Color32::from_rgb(0x38, 0x3A, 0x40),
-            bg_modifier_selected: Color32::from_rgb(0x40, 0x42, 0x49),
-            bg_modifier_hover: Color32::from_rgb(0x35, 0x37, 0x3C),
-            bg_message_hover: Color32::from_rgb(0x2E, 0x30, 0x35),
+            bg_tertiary: Color32::from_rgb(0x12, 0x12, 0x14),
+            bg_secondary: Color32::from_rgb(0x1A, 0x1A, 0x1E),
+            bg_user_panel: Color32::from_rgb(0x14, 0x14, 0x17),
+            bg_primary: Color32::from_rgb(0x20, 0x20, 0x24),
+            bg_floating: Color32::from_rgb(0x14, 0x14, 0x18),
+            bg_composer: Color32::from_rgb(0x28, 0x29, 0x30),
+            bg_modifier_selected: Color32::from_rgb(0x2E, 0x30, 0x38),
+            bg_modifier_hover: Color32::from_rgb(0x25, 0x26, 0x2C),
+            bg_message_hover: Color32::from_rgb(0x24, 0x25, 0x2A),
             accent: Color32::from_rgb(0x58, 0x65, 0xF2),
             accent_hover: Color32::from_rgb(0x47, 0x52, 0xC4),
             text_header: Color32::from_rgb(0xF2, 0xF3, 0xF5),
             text_normal: Color32::from_rgb(0xDB, 0xDE, 0xE1),
-            text_muted: Color32::from_rgb(0x94, 0x9B, 0xA4),
-            text_link: Color32::from_rgb(0x00, 0xA8, 0xFC),
-            mention_bg: Color32::from_rgba_unmultiplied(0x58, 0x65, 0xF2, 0x42),
+            text_muted: Color32::from_rgb(0x8E, 0x92, 0x9F),
+            text_link: Color32::from_rgb(0x4C, 0xB5, 0xFF),
+            mention_bg: Color32::from_rgb(0x2A, 0x2E, 0x4E),
             mention_fg: Color32::from_rgb(0xC9, 0xCD, 0xFB),
-            border_subtle: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x12),
+            border_subtle: Color32::from_rgb(0x29, 0x2A, 0x32),
             green: Color32::from_rgb(0x23, 0xA5, 0x5A),
             yellow: Color32::from_rgb(0xF0, 0xB2, 0x32),
-            red: Color32::from_rgb(0xF2, 0x3F, 0x42),
+            red: Color32::from_rgb(0xDA, 0x37, 0x3C),
             corner_radius: 8.0,
-            font_size: 14.5,
+            font_size: 14.0,
         }
     }
 }
@@ -344,6 +345,9 @@ impl BuffCordTheme {
     }
 
     pub fn apply_to_egui(&self, ctx: &egui::Context) {
+        let mut style = (*ctx.style()).clone();
+        let rad = egui::CornerRadius::same(6);
+
         let mut visuals = egui::Visuals::dark();
         visuals.override_text_color = Some(self.text_normal);
         visuals.panel_fill = self.bg_primary;
@@ -358,26 +362,48 @@ impl BuffCordTheme {
             120,
         );
         visuals.selection.stroke = egui::Stroke::new(1.0_f32, self.text_header);
+
         visuals.widgets.noninteractive.bg_fill = self.bg_secondary;
+        visuals.widgets.noninteractive.weak_bg_fill = self.bg_secondary;
         visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, self.text_normal);
         visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, self.border_subtle);
+        visuals.widgets.noninteractive.corner_radius = rad;
+
         visuals.widgets.inactive.bg_fill = self.bg_composer;
+        visuals.widgets.inactive.weak_bg_fill = self.bg_composer;
         visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, self.text_normal);
         visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+        visuals.widgets.inactive.corner_radius = rad;
+
         visuals.widgets.hovered.bg_fill = self.bg_modifier_hover;
+        visuals.widgets.hovered.weak_bg_fill = self.bg_modifier_hover;
         visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, self.text_header);
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, self.border_subtle);
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+        visuals.widgets.hovered.corner_radius = rad;
+
         visuals.widgets.active.bg_fill = self.bg_modifier_selected;
+        visuals.widgets.active.weak_bg_fill = self.bg_modifier_selected;
         visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, self.text_header);
+        visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+        visuals.widgets.active.corner_radius = rad;
+
         visuals.window_stroke = egui::Stroke::new(1.0_f32, self.border_subtle);
         visuals.window_corner_radius = egui::CornerRadius::same(self.corner_radius as u8);
         visuals.popup_shadow = egui::Shadow {
             offset: [0, 8],
             blur: 20,
             spread: 0,
-            color: Color32::from_black_alpha(130),
+            color: Color32::from_black_alpha(150),
         };
-        ctx.set_visuals(visuals);
+        visuals.window_shadow = visuals.popup_shadow;
+
+        style.visuals = visuals;
+        style.spacing.scroll = egui::style::ScrollStyle::floating();
+        style.spacing.scroll.bar_width = 5.0;
+        style.spacing.scroll.floating_width = 5.0;
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        ctx.set_style(style);
     }
 }
 
