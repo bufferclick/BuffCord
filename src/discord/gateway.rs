@@ -588,6 +588,9 @@ fn inflate_zlib_packet(inflater: &mut Decompress, input: &[u8]) -> Option<String
         if matches!(status, flate2::Status::StreamEnd) {
             break;
         }
+        if consumed >= input.len() && delta_out < chunk.len() {
+            break;
+        }
         if delta_in == 0 && delta_out == 0 {
             break;
         }
@@ -1078,16 +1081,22 @@ mod tests {
         let mut out = Vec::with_capacity(raw.len() + 64);
         let mut buf = [0u8; 4096];
         let mut consumed = 0usize;
-        loop {
+        while consumed < raw.len() {
             let before_in = comp.total_in();
             let before_out = comp.total_out();
-            comp.compress(&raw[consumed..], &mut buf, FlushCompress::Sync)
+            comp.compress(&raw[consumed..], &mut buf, FlushCompress::None)
                 .unwrap();
-            let din = (comp.total_in() - before_in) as usize;
+            consumed += (comp.total_in() - before_in) as usize;
             let dout = (comp.total_out() - before_out) as usize;
-            consumed += din;
             out.extend_from_slice(&buf[..dout]);
-            if consumed >= raw.len() && dout == 0 {
+        }
+        // Flush exactly one Z_SYNC_FLUSH marker (00 00 FF FF)
+        loop {
+            let before_out = comp.total_out();
+            comp.compress(&[], &mut buf, FlushCompress::Sync).unwrap();
+            let dout = (comp.total_out() - before_out) as usize;
+            out.extend_from_slice(&buf[..dout]);
+            if dout < buf.len() {
                 break;
             }
         }
