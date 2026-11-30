@@ -708,11 +708,11 @@ fn main() {
                         }
                         needs_redraw = true;
                     }
-                    WindowEvent::DroppedFile(path) => {
-                        if !ui_state.show_login && ui_state.selected_channel_id.is_some() {
-                            ui_state.pending_attachment = Some(path);
-                            needs_redraw = true;
-                        }
+                    WindowEvent::DroppedFile(path)
+                        if !ui_state.show_login && ui_state.selected_channel_id.is_some() =>
+                    {
+                        ui_state.pending_attachment = Some(path);
+                        needs_redraw = true;
                     }
                     _ => {}
                 }
@@ -951,7 +951,7 @@ fn main() {
                     let entry = ui_state.messages.entry(channel_id.clone()).or_default();
                     if prepend {
                         let mut combined = messages;
-                        combined.extend(entry.drain(..));
+                        combined.append(entry);
                         if combined.len() > 250 {
                             combined.truncate(250);
                         }
@@ -1052,108 +1052,107 @@ fn main() {
                 }
             },
 
-            Event::MainEventsCleared => {
-                if !stripped_game_mode && (needs_redraw || now >= next_repaint_at) {
-                    needs_redraw = false;
-                    let phys = main_window.inner_size();
-                    if phys.width > 0 && phys.height > 0 {
-                        let scale = main_window.scale_factor() as f32;
-                        let logical_w = phys.width as f32 / scale;
-                        let logical_h = phys.height as f32 / scale;
+            Event::MainEventsCleared
+                if !stripped_game_mode && (needs_redraw || now >= next_repaint_at) =>
+            {
+                needs_redraw = false;
+                let phys = main_window.inner_size();
+                if phys.width > 0 && phys.height > 0 {
+                    let scale = main_window.scale_factor() as f32;
+                    let logical_w = phys.width as f32 / scale;
+                    let logical_h = phys.height as f32 / scale;
 
-                        let mut raw_input = RawInput {
-                            screen_rect: Some(Rect::from_min_size(
-                                Pos2::ZERO,
-                                vec2(logical_w, logical_h),
-                            )),
-                            time: Some(start_instant.elapsed().as_secs_f64()),
-                            modifiers: modifiers_from_tao(current_modifiers),
-                            events: std::mem::take(&mut pending_events),
+                    let mut raw_input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            vec2(logical_w, logical_h),
+                        )),
+                        time: Some(start_instant.elapsed().as_secs_f64()),
+                        modifiers: modifiers_from_tao(current_modifiers),
+                        events: std::mem::take(&mut pending_events),
+                        ..Default::default()
+                    };
+                    raw_input.viewports.insert(
+                        ViewportId::ROOT,
+                        ViewportInfo {
+                            native_pixels_per_point: Some(scale),
+                            focused: Some(window_focused),
                             ..Default::default()
-                        };
-                        raw_input.viewports.insert(
-                            ViewportId::ROOT,
-                            ViewportInfo {
-                                native_pixels_per_point: Some(scale),
-                                focused: Some(window_focused),
-                                ..Default::default()
-                            },
+                        },
+                    );
+
+                    let img_px = proxy.clone();
+                    let on_image = move |dec: DecodedImage| {
+                        let _ = img_px.send_event(AppEvent::ImageReady(dec));
+                    };
+
+                    let mut emitted_actions = Vec::new();
+                    let full_output = egui_ctx.run(raw_input, |ctx| {
+                        emitted_actions = render_app(
+                            ctx,
+                            &mut ui_state,
+                            &mut config,
+                            &accounts,
+                            &mut images,
+                            &rt_handle,
+                            &on_image,
                         );
+                    });
 
-                        let img_px = proxy.clone();
-                        let on_image = move |dec: DecodedImage| {
-                            let _ = img_px.send_event(AppEvent::ImageReady(dec));
-                        };
-
-                        let mut emitted_actions = Vec::new();
-                        let full_output = egui_ctx.run(raw_input, |ctx| {
-                            emitted_actions = render_app(
-                                ctx,
-                                &mut ui_state,
-                                &mut config,
-                                &accounts,
-                                &mut images,
-                                &rt_handle,
-                                &on_image,
-                            );
-                        });
-
-                        for cmd in &full_output.platform_output.commands {
-                            match cmd {
-                                OutputCommand::CopyText(txt) => write_clipboard_text(txt),
-                                OutputCommand::OpenUrl(ou) => open_external_url(&ou.url),
-                                _ => {}
-                            }
+                    for cmd in &full_output.platform_output.commands {
+                        match cmd {
+                            OutputCommand::CopyText(txt) => write_clipboard_text(txt),
+                            OutputCommand::OpenUrl(ou) => open_external_url(&ou.url),
+                            _ => {}
                         }
-
-                        // Rasterize & blit via pure Win32 GDI (zero GPU driver RAM bloat!)
-                        let primitives =
-                            egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-                        renderer.apply_textures_delta(&full_output.textures_delta);
-                        renderer.paint_and_present(
-                            main_hwnd,
-                            phys.width,
-                            phys.height,
-                            full_output.pixels_per_point,
-                            ui_state.theme.bg_primary,
-                            &primitives,
-                        );
-                        renderer.free_textures(&full_output.textures_delta);
-
-                        for action in emitted_actions {
-                            execute_ui_action(
-                                action,
-                                target,
-                                &mut ui_state,
-                                &mut config,
-                                &mut accounts,
-                                &mut current_token,
-                                &mut current_profile_id,
-                                &mut gateway,
-                                &mut remote_auth,
-                                &mut popup_webview,
-                                &mut renderer,
-                                &mut images,
-                                &mut stripped_game_mode,
-                                &mut prefetched_channels,
-                                &rt_handle,
-                                &proxy,
-                                &base_dir,
-                                &main_window,
-                                main_hwnd,
-                            );
-                            needs_redraw = true;
-                        }
-
-                        let delay = full_output
-                            .viewport_output
-                            .get(&ViewportId::ROOT)
-                            .map(|v| v.repaint_delay)
-                            .unwrap_or(Duration::from_secs(1));
-                        let clamped =
-                            delay.clamp(Duration::from_millis(16), Duration::from_secs(2));
-                        next_repaint_at = Instant::now() + clamped;
                     }
+
+                    // Rasterize & blit via pure Win32 GDI (zero GPU driver RAM bloat!)
+                    let primitives =
+                        egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+                    renderer.apply_textures_delta(&full_output.textures_delta);
+                    renderer.paint_and_present(
+                        main_hwnd,
+                        phys.width,
+                        phys.height,
+                        full_output.pixels_per_point,
+                        ui_state.theme.bg_primary,
+                        &primitives,
+                    );
+                    renderer.free_textures(&full_output.textures_delta);
+
+                    for action in emitted_actions {
+                        execute_ui_action(
+                            action,
+                            target,
+                            &mut ui_state,
+                            &mut config,
+                            &mut accounts,
+                            &mut current_token,
+                            &mut current_profile_id,
+                            &mut gateway,
+                            &mut remote_auth,
+                            &mut popup_webview,
+                            &mut renderer,
+                            &mut images,
+                            &mut stripped_game_mode,
+                            &mut prefetched_channels,
+                            &rt_handle,
+                            &proxy,
+                            &base_dir,
+                            &main_window,
+                            main_hwnd,
+                        );
+                        needs_redraw = true;
+                    }
+
+                    let delay = full_output
+                        .viewport_output
+                        .get(&ViewportId::ROOT)
+                        .map(|v| v.repaint_delay)
+                        .unwrap_or(Duration::from_secs(1));
+                    let clamped = delay.clamp(Duration::from_millis(16), Duration::from_secs(2));
+                    next_repaint_at = Instant::now() + clamped;
                 }
             }
             _ => {}
