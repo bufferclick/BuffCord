@@ -50,6 +50,7 @@ pub fn init_cached_ping_sound(data_dir: &Path) {
 }
 
 /// Saves the captured official Discord `message1` WAV to disk and loads it for immediate playback.
+#[allow(dead_code)]
 pub fn save_and_load_discord_ping_wav(data_dir: &Path, wav_bytes: &[u8]) -> bool {
     if !is_valid_wav_bytes(wav_bytes) {
         return false;
@@ -66,6 +67,7 @@ pub fn save_and_load_discord_ping_wav(data_dir: &Path, wav_bytes: &[u8]) -> bool
 }
 
 /// Returns true if Discord's official `message1` ping sound is already cached in memory.
+#[allow(dead_code)]
 pub fn has_cached_discord_ping() -> bool {
     DISCORD_PING_WAV_U16.get().is_some()
 }

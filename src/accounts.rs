@@ -37,6 +37,7 @@ fn default_url() -> String {
 }
 
 /// Safe public view of an account sent to the UI (never exposes tokens).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublicAccountInfo {
     pub profile_id: String,
@@ -232,6 +233,7 @@ impl AccountStore {
     }
 
     /// Update only the encrypted session token for the active profile.
+    #[allow(dead_code)]
     pub fn update_token(&mut self, profile_id: &str, token: &str) -> bool {
         let trimmed = token.trim();
         if trimmed.is_empty() {
@@ -254,6 +256,7 @@ impl AccountStore {
         false
     }
 
+    #[allow(dead_code)]
     pub fn update_last_url(&mut self, profile_id: &str, url: &str) {
         if !url.starts_with("https://discord.com/") {
             return;

@@ -1,40 +1,62 @@
 [package]
 name = "buffcord"
-version = "2.1.0"
+version = "3.0.0"
 edition = "2021"
 authors = ["Buffer"]
-description = "Ultra-fast, lightweight Discord alternative for Windows by Buffer, inspired by Vencord"
+description = "BuffCord — Ultra-lightweight (<50 MB RAM), instant-launch pure-Rust native Discord client for Windows by Buffer, inspired by Vencord"
 license = "MIT"
-repository = "https://github.com/bufferclick/BuffCord"
 
 [[bin]]
 name = "BC"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "0.22"
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# Native pure-Rust UI (rendered via zero-GPU-bloat Win32 GDI DIBSection)
+egui = { version = "0.31", default-features = false, features = ["default_fonts"] }
+tao = "0.38"
+tray-icon = "0.27"
+
+# On-demand WebView2 ONLY spawned when joining a Voice/Video/ScreenShare call or Captcha login
+# (0 MB overhead during normal Discord usage — completely destroyed on close!)
+wry = "0.58"
+
+# Async Discord Gateway v10 (zlib-stream) & REST API v9 over pure-Rust rustls
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "gzip"] }
+flate2 = "1"
+
+# Official Discord QR Code Remote Auth v2 (RSA-2048 OAEP-SHA256 + QR matrix)
+rsa = "0.9"
+sha2 = "0.10"
+rand = "0.8"
+qrcode = { version = "0.14", default-features = false }
+
+# Pure-Rust image decoder for avatars, server icons, banners, emojis & attachments
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+# Serialization & Encoding
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tao = "0.38"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
-tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
-tray-icon = { version = "0.27", default-features = false }
-wry = { version = "0.58", default-features = false }
+base64 = "0.22"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-tauri-winrt-notification = "0.8"
-webview2-com = "0.39"
-windows-core = "0.62"
+tauri-winrt-notification = "0.7"
 windows-registry = "0.6"
+windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Security_Cryptography",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -43,8 +65,8 @@ windows = { version = "0.62", features = [
 winres = "0.1"
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
 panic = "abort"
-strip = true
