@@ -3173,6 +3173,7 @@ fn render_message_row<F>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_markdown_with_actions<F>(
     ui: &mut Ui,
     content: &str,

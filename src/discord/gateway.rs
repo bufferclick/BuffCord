@@ -1241,7 +1241,7 @@ mod tests {
             pseudo_random.push(ch);
         }
 
-        let payloads = vec![
+        let payloads = [
             r#"{"op":10,"d":{"heartbeat_interval":41250}}"#.to_string(),
             format!("{{\"op\":0,\"t\":\"READY\",\"pad\":\"{}\"}}", "xyz12345".repeat(45_000)),
             format!("{{\"op\":0,\"t\":\"READY_SUPPLEMENTAL\",\"rnd\":\"{pseudo_random}\"}}"),

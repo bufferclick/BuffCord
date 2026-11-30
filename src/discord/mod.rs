@@ -767,8 +767,8 @@ fn parse_pb_guild_folder(slice: &[u8]) -> GuildFolder {
             }
             (1, 2) => {
                 if let Some(packed) = read_pb_len_slice(slice, &mut p) {
-                    for chunk in packed.chunks_exact(8) {
-                        let id = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
+                    for &chunk in packed.as_chunks::<8>().0 {
+                        let id = u64::from_le_bytes(chunk);
                         if id != 0 {
                             folder.guild_ids.push(id.to_string());
                         }
@@ -850,8 +850,8 @@ fn parse_pb_guild_folders_msg(slice: &[u8]) -> Vec<GuildFolder> {
             }
             (2, 2) => {
                 if let Some(packed) = read_pb_len_slice(slice, &mut p) {
-                    for chunk in packed.chunks_exact(8) {
-                        let id = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
+                    for &chunk in packed.as_chunks::<8>().0 {
+                        let id = u64::from_le_bytes(chunk);
                         if id != 0 {
                             positions.push(id.to_string());
                         }
@@ -1021,14 +1021,14 @@ mod tests {
         packed_ids.extend_from_slice(&222u64.to_le_bytes());
         push_len(&mut f1, 1, &packed_ids);
         let mut id_wrap = Vec::new();
-        push_varint(&mut id_wrap, (1 << 3) | 0);
+        push_varint(&mut id_wrap, 1 << 3);
         push_varint(&mut id_wrap, 42);
         push_len(&mut f1, 2, &id_wrap);
         let mut name_wrap = Vec::new();
         push_len(&mut name_wrap, 1, b"Gaming");
         push_len(&mut f1, 3, &name_wrap);
         let mut color_wrap = Vec::new();
-        push_varint(&mut color_wrap, (1 << 3) | 0);
+        push_varint(&mut color_wrap, 1 << 3);
         push_varint(&mut color_wrap, 0x5865F2);
         push_len(&mut f1, 4, &color_wrap);
 
