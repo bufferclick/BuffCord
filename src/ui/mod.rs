@@ -18,8 +18,8 @@ use crate::discord::images::{DecodedImage, ImageCache, ImageKind};
 use crate::discord::remote_auth::QrMatrix;
 use crate::discord::{
     format_message_timestamp, snowflake_to_date_string, DiscordChannel, DiscordGuild,
-    DiscordMessage, DiscordProfile, DiscordQuest, DiscordUser, MemberListRow, PresenceStatus,
-    ReadStateTracker, Relationship, UserPresence,
+    DiscordMessage, DiscordProfile, DiscordQuest, DiscordRole, DiscordUser, MemberListRow,
+    PresenceStatus, ReadStateTracker, Relationship, UserPresence,
 };
 use crate::memory::MemoryStats;
 use crate::plugins::BUILTIN_PLUGINS;
@@ -341,7 +341,7 @@ impl BuffCordUiState {
 /// Checks whether the user is currently holding `Ctrl + Shift + Alt` (Factory Reset chord).
 fn is_factory_reset_chord_held(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.modifiers.alt)
-        || crate::memory::is_ctrl_shift_alt_pressed()
+        || crate::memory::ctrl_shift_alt_held()
 }
 
 /// Renders one complete frame of BuffCord and returns any emitted `UiAction`s.
@@ -556,18 +556,18 @@ fn render_top_bar(ctx: &egui::Context, state: &mut BuffCordUiState, actions: &mu
                     }
 
                     // Live RAM telemetry chip
-                    let ram_mb = state.ram.total_mb();
-                    let (ram_bg, ram_fg) = if ram_mb < 55.0 {
+                    let ram_mb = state.ram.total_mb;
+                    let (ram_bg, ram_fg) = if ram_mb < 55 {
                         (Color32::from_rgb(0x16, 0x2C, 0x20), Color32::from_rgb(0x57, 0xF2, 0x87))
-                    } else if ram_mb < 120.0 {
+                    } else if ram_mb < 120 {
                         (Color32::from_rgb(0x2D, 0x26, 0x16), theme.yellow)
                     } else {
                         (Color32::from_rgb(0x32, 0x19, 0x1B), theme.red)
                     };
                     let ram_label = if state.call_window_open {
-                        format!("{:.0} MB (In Call)", ram_mb)
+                        format!("{ram_mb} MB (In Call)")
                     } else {
-                        format!("{:.0} MB RAM", ram_mb)
+                        format!("{ram_mb} MB RAM")
                     };
                     pill_badge(ui, &ram_label, ram_bg, ram_fg);
                 });
@@ -678,7 +678,9 @@ fn render_guild_rail<F>(
                             mentions += state.read_state.mentions(cid);
                         }
                         let tex = icon_url.as_deref().and_then(|url| {
-                            images.get_or_fetch(url, ImageKind::GuildIcon, rt, on_image.clone())
+                            images
+                                .get_or_request(url, ImageKind::ServerIcon, rt, on_image.clone())
+                                .cloned()
                         });
 
                         let resp = paint_guild_pill(
@@ -1002,12 +1004,9 @@ fn render_channel_sidebar<F>(
                                 };
 
                                 let av_tex = av_url.as_deref().and_then(|url| {
-                                    images.get_or_fetch(
-                                        url,
-                                        ImageKind::Avatar,
-                                        rt,
-                                        on_image.clone(),
-                                    )
+                                    images
+                                        .get_or_request(url, ImageKind::Avatar, rt, on_image.clone())
+                                        .cloned()
                                 });
 
                                 if paint_avatar(
@@ -1180,7 +1179,7 @@ fn render_dm_sidebar_body<F>(
         .iter()
         .filter(|dm| {
             filter.is_empty()
-                || dm.display_title().to_lowercase().contains(&filter)
+                || dm.display_name().to_lowercase().contains(&filter)
                 || dm
                     .recipients
                     .iter()
@@ -1212,7 +1211,7 @@ fn render_dm_sidebar_body<F>(
             && state.selected_channel_id.as_deref() == Some(dm.id.as_str());
         let unread = state.read_state.is_unread(&dm.id);
         let mentions = state.read_state.mentions(&dm.id);
-        let title = dm.display_title();
+        let title = dm.display_name();
 
         let (peer_id, av_url, init, peer_status, subtitle) = if let Some(r) = dm.recipients.first()
         {
@@ -1237,7 +1236,9 @@ fn render_dm_sidebar_body<F>(
         };
 
         let av_tex = av_url.as_deref().and_then(|url| {
-            images.get_or_fetch(url, ImageKind::Avatar, rt, on_image.clone())
+            images
+                .get_or_request(url, ImageKind::Avatar, rt, on_image.clone())
+                .cloned()
         });
 
         let row_h = 42.0;
@@ -1531,7 +1532,7 @@ fn render_channel_row(
         );
     }
 
-    let icon = if ch.is_voice() {
+    let icon = if ch.is_voice_like() {
         VectorIcon::Speaker
     } else {
         VectorIcon::Hash
@@ -1592,7 +1593,7 @@ fn render_channel_row(
     }
 
     if resp.clicked() {
-        if ch.is_voice() {
+        if ch.is_voice_like() {
             actions.push(UiAction::OpenCallWindow {
                 guild_id: Some(guild_id.to_string()),
                 channel_id: ch.id.clone(),
@@ -1697,12 +1698,9 @@ fn render_member_list<F>(
                                 });
 
                                 let av_tex = av_url.as_deref().and_then(|url| {
-                                    images.get_or_fetch(
-                                        url,
-                                        ImageKind::Avatar,
-                                        rt,
-                                        on_image.clone(),
-                                    )
+                                    images
+                                        .get_or_request(url, ImageKind::Avatar, rt, on_image.clone())
+                                        .cloned()
                                 });
 
                                 let (rect, resp) = ui.allocate_exact_size(
@@ -1849,7 +1847,7 @@ fn render_chat_view<F>(
                         paint_icon(ui.painter(), ir, VectorIcon::Hash, theme.text_muted);
                     }
                     ui.label(
-                        RichText::new(ch.display_title())
+                        RichText::new(ch.display_name())
                             .strong()
                             .size(15.0)
                             .color(theme.text_header),
@@ -1957,7 +1955,7 @@ fn render_chat_view<F>(
                             actions.push(UiAction::OpenCallWindow {
                                 guild_id: ch.guild_id.clone(),
                                 channel_id: ch.id.clone(),
-                                label: format!("Call: {}", ch.display_title()),
+                                label: format!("Call: {}", ch.display_name()),
                             });
                         }
                     });
@@ -2087,7 +2085,7 @@ fn render_chat_view<F>(
                             );
                         } else {
                             ui.label(
-                                RichText::new(format!("Welcome to {}!", ch.display_title()))
+                                RichText::new(format!("Welcome to {}!", ch.display_name()))
                                     .strong()
                                     .size(22.0)
                                     .color(theme.text_header),
@@ -2120,6 +2118,7 @@ fn render_chat_view<F>(
                         is_grouped,
                         &self_uid,
                         state,
+                        config,
                         images,
                         rt,
                         on_image,
@@ -2201,6 +2200,7 @@ fn render_message_row<F>(
     grouped: bool,
     self_uid: &str,
     state: &mut BuffCordUiState,
+    config: &BuffCordConfig,
     images: &mut ImageCache,
     rt: &tokio::runtime::Handle,
     on_image: &F,
@@ -2266,7 +2266,9 @@ fn render_message_row<F>(
                 // Left gutter (38px avatar or blank gutter for grouped follow-up)
                 if !grouped {
                     let av_tex = msg.author.avatar_url(64).and_then(|url| {
-                        images.get_or_fetch(&url, ImageKind::Avatar, rt, on_image.clone())
+                        images
+                            .get_or_request(&url, ImageKind::Avatar, rt, on_image.clone())
+                            .cloned()
                     });
                     if paint_avatar(
                         ui,
@@ -2342,22 +2344,34 @@ fn render_message_row<F>(
 
                     // Markdown text body
                     if !msg.content.is_empty() {
+                        let empty_channels: &[DiscordChannel] = &[];
+                        let empty_roles: HashMap<String, DiscordRole> = HashMap::new();
                         let md_ctx = MarkdownContext {
                             users: &state.users,
-                            guild: state.current_guild(),
+                            channels: state
+                                .current_guild()
+                                .map(|g| g.channels.as_slice())
+                                .unwrap_or(empty_channels),
+                            roles: state
+                                .current_guild()
+                                .map(|g| &g.roles)
+                                .unwrap_or(&empty_roles),
                             theme: &theme,
+                            clear_urls: config.is_plugin_enabled("clear_urls"),
+                            deleted: msg.deleted_locally,
                         };
-                        let clicks = render_markdown(ui, &msg.content, &md_ctx);
-                        for clk in clicks {
+                        if let Some(clk) =
+                            render_markdown(ui, &msg.content, &md_ctx, images, rt, on_image)
+                        {
                             match clk {
                                 MarkdownClick::OpenUrl(u) => actions.push(UiAction::OpenUrl(u)),
-                                MarkdownClick::OpenUser(uid) => {
+                                MarkdownClick::OpenUserProfile(uid) => {
                                     actions.push(UiAction::OpenUserProfile {
                                         user_id: uid,
                                         guild_id: state.selected_guild_id.clone(),
                                     });
                                 }
-                                MarkdownClick::OpenChannel(cid) => {
+                                MarkdownClick::JumpChannel(cid) => {
                                     state.selected_channel_id = Some(cid.clone());
                                     state.scroll_to_bottom = true;
                                     actions.push(UiAction::SelectChannel {
@@ -2372,12 +2386,15 @@ fn render_message_row<F>(
                     // Attachments (images rendered crisp inline, files as sleek download cards)
                     for att in &msg.attachments {
                         if att.is_image() {
-                            if let Some(tex) = images.get_or_fetch(
-                                &att.url,
-                                ImageKind::Attachment,
-                                rt,
-                                on_image.clone(),
-                            ) {
+                            if let Some(tex) = images
+                                .get_or_request(
+                                    &att.url,
+                                    ImageKind::Attachment,
+                                    rt,
+                                    on_image.clone(),
+                                )
+                                .cloned()
+                            {
                                 let sz = tex.size_vec2();
                                 let max_w = (ui.available_width() - 24.0).clamp(160.0, 420.0);
                                 let scale = (max_w / sz.x.max(1.0)).min(280.0 / sz.y.max(1.0)).min(1.0);
@@ -2819,7 +2836,7 @@ fn render_composer_dock(
                 let hint = if ch.guild_id.is_some() {
                     format!("Message #{}", ch.name)
                 } else {
-                    format!("Message {}", ch.display_title())
+                    format!("Message {}", ch.display_name())
                 };
                 let input_w = (ui.available_width() - 40.0).max(120.0);
                 let resp = ui.add(
@@ -3001,7 +3018,9 @@ fn render_friends_view<F>(
                             .map(|p| p.status)
                             .unwrap_or(PresenceStatus::Offline);
                         let av_tex = rel.user.avatar_url(64).and_then(|url| {
-                            images.get_or_fetch(&url, ImageKind::Avatar, rt, on_image.clone())
+                            images
+                                .get_or_request(&url, ImageKind::Avatar, rt, on_image.clone())
+                                .cloned()
                         });
 
                         Frame::new()
@@ -3624,7 +3643,7 @@ fn render_settings_game_mode(
                 cols[0].vertical(|ui| {
                     ui.label(RichText::new("ACTIVE RAM").size(10.5).color(theme.text_muted));
                     ui.label(
-                        RichText::new(format!("{:.1} MB", state.ram.total_mb()))
+                        RichText::new(format!("{} MB", state.ram.total_mb))
                             .strong()
                             .size(22.0)
                             .color(theme.green),
@@ -3666,7 +3685,7 @@ fn render_settings_game_mode(
         ui,
         "Auto-Strip when minimized or tabbed out",
         "Drops the GDI frame surface and image textures after a short delay so BuffCord idles around 5-10 MB while gaming.",
-        &mut config.game_mode.enabled,
+        &mut config.game_mode.auto_hibernate,
         &theme,
     );
     changed |= setting_toggle_card(
@@ -3680,14 +3699,14 @@ fn render_settings_game_mode(
         ui,
         "Authentic Discord Ping Sound",
         "Plays the classic Discord notification ping on mentions and DMs even while stripped in Game Mode.",
-        &mut config.game_mode.ping_sound_enabled,
+        &mut config.game_mode.play_ping_sound,
         &theme,
     );
     changed |= setting_toggle_card(
         ui,
         "Windows Toast Notifications",
         "Shows native Windows desktop notifications for mentions and direct messages.",
-        &mut config.game_mode.toast_notifications_enabled,
+        &mut config.game_mode.show_toast_notifications,
         &theme,
     );
     changed |= setting_toggle_card(
@@ -3810,9 +3829,9 @@ fn render_settings_accounts(
                                 pill_badge(ui, "ACTIVE", theme.green, Color32::WHITE);
                             }
                         });
-                        if let Some(u) = &acc.username {
+                        if !acc.username.is_empty() {
                             ui.label(
-                                RichText::new(format!("@{u}"))
+                                RichText::new(format!("@{}", acc.username))
                                     .size(12.0)
                                     .color(theme.text_muted),
                             );
@@ -4250,9 +4269,8 @@ fn render_login_screen(
                                                     .color(theme.text_muted),
                                             );
                                             for acc in &accounts.accounts {
-                                                if secondary_button(ui, acc.display_name(), &theme)
-                                                    .clicked()
-                                                {
+                                                let dname = acc.display_name();
+                                                if secondary_button(ui, &dname, &theme).clicked() {
                                                     actions.push(UiAction::SwitchAccount(
                                                         acc.profile_id.clone(),
                                                     ));
@@ -4444,7 +4462,7 @@ fn render_account_switcher_popout(
                             let label = if active {
                                 format!("{} (Active)", acc.display_name())
                             } else {
-                                acc.display_name().to_string()
+                                acc.display_name()
                             };
                             if styled_button_sized(
                                 ui,
@@ -4798,12 +4816,10 @@ fn render_profile_card_overlay<F>(
                                 "https://cdn.discordapp.com/banners/{}/{b_hash}.{ext}?size=512",
                                 prof.user.id
                             );
-                            if let Some(tex) = images.get_or_fetch(
-                                &url,
-                                ImageKind::Banner,
-                                rt,
-                                on_image.clone(),
-                            ) {
+                            if let Some(tex) = images
+                                .get_or_request(&url, ImageKind::Banner, rt, on_image.clone())
+                                .cloned()
+                            {
                                 ui.painter().image(
                                     tex.id(),
                                     banner_r,
@@ -4865,12 +4881,14 @@ fn render_profile_card_overlay<F>(
                                 ui.vertical(|ui| {
                                     ui.horizontal_centered(|ui| {
                                         let av_tex = prof.user.avatar_url(128).and_then(|url| {
-                                            images.get_or_fetch(
-                                                &url,
-                                                ImageKind::Avatar,
-                                                rt,
-                                                on_image.clone(),
-                                            )
+                                            images
+                                                .get_or_request(
+                                                    &url,
+                                                    ImageKind::Avatar,
+                                                    rt,
+                                                    on_image.clone(),
+                                                )
+                                                .cloned()
                                         });
                                         let _ = paint_avatar(
                                             ui,
