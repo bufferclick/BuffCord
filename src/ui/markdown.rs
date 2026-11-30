@@ -6,7 +6,7 @@
 
 use crate::css::BuffCordTheme;
 use crate::discord::images::{DecodedImage, ImageCache, ImageKind};
-use crate::discord::{DiscordChannel, DiscordRole, DiscordUser};
+use crate::discord::{safe_prefix, DiscordChannel, DiscordRole, DiscordUser};
 use egui::{vec2, Color32, CornerRadius, FontId, Frame, Margin, RichText, Stroke, Ui};
 use std::collections::HashMap;
 
@@ -122,11 +122,54 @@ where
                 ui.painter()
                     .rect_filled(bar_rect, CornerRadius::same(2), Color32::from_rgb(0x4E, 0x50, 0x58));
                 ui.add_space(4.0);
-                if let Some(c) = render_inline_line(ui, quoted, ctx, images, rt, on_image) {
+                if let Some(c) =
+                    render_inline_line_styled(ui, quoted, ctx, images, rt, on_image, 0.0, false, false)
+                {
                     clicked = Some(c);
                 }
             });
-        } else if let Some(c) = render_inline_line(ui, line, ctx, images, rt, on_image) {
+        } else if let Some(h3) = line.strip_prefix("### ") {
+            if let Some(c) =
+                render_inline_line_styled(ui, h3, ctx, images, rt, on_image, 1.5, true, false)
+            {
+                clicked = Some(c);
+            }
+        } else if let Some(h2) = line.strip_prefix("## ") {
+            if let Some(c) =
+                render_inline_line_styled(ui, h2, ctx, images, rt, on_image, 3.5, true, false)
+            {
+                clicked = Some(c);
+            }
+        } else if let Some(h1) = line.strip_prefix("# ") {
+            if let Some(c) =
+                render_inline_line_styled(ui, h1, ctx, images, rt, on_image, 6.0, true, false)
+            {
+                clicked = Some(c);
+            }
+        } else if let Some(sub) = line.strip_prefix("-# ") {
+            if let Some(c) =
+                render_inline_line_styled(ui, sub, ctx, images, rt, on_image, -2.0, false, true)
+            {
+                clicked = Some(c);
+            }
+        } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("•")
+                        .size(ctx.theme.font_size)
+                        .color(ctx.theme.text_muted),
+                );
+                ui.add_space(4.0);
+                if let Some(c) =
+                    render_inline_line_styled(ui, item, ctx, images, rt, on_image, 0.0, false, false)
+                {
+                    clicked = Some(c);
+                }
+            });
+        } else if let Some(c) =
+            render_inline_line_styled(ui, line, ctx, images, rt, on_image, 0.0, false, false)
+        {
             clicked = Some(c);
         }
     }
@@ -142,19 +185,24 @@ enum InlineToken<'a> {
     Strike(&'a str),
     Code(&'a str),
     Url(&'a str),
+    MaskedLink { label: &'a str, url: &'a str },
     UserMention(&'a str),
     ChannelMention(&'a str),
     RoleMention(&'a str),
     CustomEmoji { name: &'a str, id: &'a str, animated: bool },
 }
 
-fn render_inline_line<F>(
+#[allow(clippy::too_many_arguments)]
+fn render_inline_line_styled<F>(
     ui: &mut Ui,
     line: &str,
     ctx: &MarkdownContext<'_>,
     images: &mut ImageCache,
     rt: &tokio::runtime::Handle,
     on_image: &F,
+    size_delta: f32,
+    force_bold: bool,
+    muted: bool,
 ) -> Option<MarkdownClick>
 where
     F: Fn(DecodedImage) + Clone + Send + 'static,
@@ -163,17 +211,23 @@ where
     let mut clicked = None;
     let base_color = if ctx.deleted {
         ctx.theme.red
+    } else if muted {
+        ctx.theme.text_muted
     } else {
         ctx.theme.text_normal
     };
-    let size = ctx.theme.font_size;
+    let size = (ctx.theme.font_size + size_delta).max(10.5);
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         for tok in tokens {
             match tok {
                 InlineToken::Plain(s) => {
-                    ui.label(RichText::new(s).size(size).color(base_color));
+                    let mut rt_text = RichText::new(s).size(size).color(base_color);
+                    if force_bold {
+                        rt_text = rt_text.strong();
+                    }
+                    ui.label(rt_text);
                 }
                 InlineToken::Bold(s) => {
                     ui.label(RichText::new(s).size(size).strong().color(base_color));
@@ -214,12 +268,32 @@ where
                         clicked = Some(MarkdownClick::OpenUrl(target));
                     }
                 }
+                InlineToken::MaskedLink { label, url } => {
+                    let clean = if ctx.clear_urls {
+                        crate::memory::clean_url_tracking(url)
+                    } else {
+                        url.to_string()
+                    };
+                    let resp = ui.add(
+                        egui::Label::new(
+                            RichText::new(label)
+                                .size(size)
+                                .color(ctx.theme.text_link)
+                                .underline(),
+                        )
+                        .sense(egui::Sense::click()),
+                    );
+                    if resp.clicked() {
+                        clicked = Some(MarkdownClick::OpenUrl(clean.clone()));
+                    }
+                    resp.on_hover_text(clean);
+                }
                 InlineToken::UserMention(uid) => {
                     let label = ctx
                         .users
                         .get(uid)
                         .map(|u| format!("@{}", u.display_name()))
-                        .unwrap_or_else(|| format!("@user-{}", &uid[..uid.len().min(6)]));
+                        .unwrap_or_else(|| format!("@user-{}", safe_prefix(uid, 6)));
                     let resp = ui.add(
                         egui::Label::new(
                             RichText::new(label)
@@ -313,6 +387,26 @@ fn tokenize_inline<'a>(input: &'a str) -> Vec<InlineToken<'a>> {
 
     while i < len {
         let rest = &input[i..];
+
+        // Masked Markdown link: [label](https://...)
+        if rest.starts_with('[') {
+            if let Some(mid) = rest.find("](") {
+                let label = &rest[1..mid];
+                let after = &rest[mid + 2..];
+                if let Some(close) = after.find(')') {
+                    let url = &after[..close];
+                    if !label.is_empty()
+                        && (url.starts_with("https://") || url.starts_with("http://"))
+                    {
+                        flush_plain(&mut out, plain_start, i);
+                        out.push(InlineToken::MaskedLink { label, url });
+                        i += mid + 2 + close + 1;
+                        plain_start = i;
+                        continue;
+                    }
+                }
+            }
+        }
 
         // URL detection
         if rest.starts_with("https://") || rest.starts_with("http://") {

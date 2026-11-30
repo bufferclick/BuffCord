@@ -219,16 +219,23 @@ impl GdiEguiRenderer {
 
             if let Some([px, py]) = image_delta.pos {
                 if let Some(existing) = self.textures.get_mut(id) {
+                    if px >= existing.width || py >= existing.height || w == 0 || h == 0 {
+                        continue;
+                    }
+                    let copy_w = w.min(existing.width - px);
                     for row in 0..h {
                         let dst_y = py + row;
                         if dst_y >= existing.height {
                             break;
                         }
-                        let src_off = row * w;
-                        let dst_off = dst_y * existing.width + px;
-                        let copy_w = w.min(existing.width.saturating_sub(px));
-                        existing.pixels[dst_off..dst_off + copy_w]
-                            .copy_from_slice(&new_pixels[src_off..src_off + copy_w]);
+                        let src_off = row.saturating_mul(w);
+                        let dst_off = dst_y.saturating_mul(existing.width).saturating_add(px);
+                        if src_off + copy_w <= new_pixels.len()
+                            && dst_off + copy_w <= existing.pixels.len()
+                        {
+                            existing.pixels[dst_off..dst_off + copy_w]
+                                .copy_from_slice(&new_pixels[src_off..src_off + copy_w]);
+                        }
                     }
                 }
             } else {
@@ -358,7 +365,20 @@ fn rasterize_mesh(
     mesh: &Mesh,
     texture: Option<&Texture>,
 ) {
-    if mesh.indices.is_empty() || mesh.vertices.is_empty() {
+    if mesh.indices.is_empty()
+        || mesh.vertices.is_empty()
+        || !ppp.is_finite()
+        || ppp <= 0.0
+        || buf.len() < fb_w.saturating_mul(fb_h)
+    {
+        return;
+    }
+
+    if !clip_rect.min.x.is_finite()
+        || !clip_rect.min.y.is_finite()
+        || !clip_rect.max.x.is_finite()
+        || !clip_rect.max.y.is_finite()
+    {
         return;
     }
 
@@ -472,6 +492,9 @@ fn try_rasterize_quad(
     for v in &verts {
         let px = v.pos.x * ppp;
         let py = v.pos.y * ppp;
+        if !px.is_finite() || !py.is_finite() || !v.uv.x.is_finite() || !v.uv.y.is_finite() {
+            return true;
+        }
         min_x = min_x.min(px);
         max_x = max_x.max(px);
         min_y = min_y.min(py);
@@ -609,6 +632,15 @@ fn rasterize_triangle(
     let y1 = v1.pos.y * ppp;
     let x2 = v2.pos.x * ppp;
     let y2 = v2.pos.y * ppp;
+    if !x0.is_finite()
+        || !y0.is_finite()
+        || !x1.is_finite()
+        || !y1.is_finite()
+        || !x2.is_finite()
+        || !y2.is_finite()
+    {
+        return;
+    }
 
     let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
     if area.abs() < 1e-4 {

@@ -32,8 +32,8 @@ use discord::gateway::{spawn_gateway, GatewayEvent, GatewayHandle, PingNotificat
 use discord::images::{DecodedImage, ImageCache};
 use discord::remote_auth::{spawn_qr_login, RemoteAuthEvent, RemoteAuthHandle};
 use discord::{
-    DiscordChannel, DiscordGuild, DiscordMessage, DiscordProfile, DiscordQuest, DiscordUser,
-    DiskStateCache, ReadStateTracker, Relationship,
+    safe_prefix, DiscordChannel, DiscordGuild, DiscordMessage, DiscordProfile, DiscordQuest,
+    DiscordUser, DiskStateCache, GuildFolder, ReadStateTracker, Relationship,
 };
 use egui::{
     pos2, vec2, Event as EguiEvent, FontData, FontDefinitions, FontFamily, Key as EguiKey,
@@ -72,6 +72,7 @@ enum AppEvent {
     RestHydrated {
         self_user: Option<DiscordUser>,
         guilds: Option<Vec<DiscordGuild>>,
+        guild_folders: Option<Vec<GuildFolder>>,
         dm_channels: Option<Vec<DiscordChannel>>,
         relationships: Option<Vec<Relationship>>,
     },
@@ -83,7 +84,7 @@ enum AppEvent {
     ImageReady(DecodedImage),
     MessagesLoaded {
         channel_id: String,
-        messages: Vec<DiscordMessage>,
+        result: Result<Vec<DiscordMessage>, String>,
         prepend: bool,
     },
     ProfileLoaded {
@@ -308,6 +309,26 @@ fn main() {
 
     let base_dir: PathBuf = data_dir();
     let _ = std::fs::create_dir_all(&base_dir);
+    let crash_log_dir = base_dir.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic".to_string()
+        };
+        let entry = format!("[BuffCord v{APP_VERSION}] PANIC at {loc}: {msg}\n");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(crash_log_dir.join("crash.log"))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, entry.as_bytes()));
+    }));
     register_windows_toast_aumid(&base_dir);
     init_cached_ping_sound(&base_dir);
 
@@ -414,6 +435,7 @@ fn main() {
                     ui_state.edit_display_name = u.display_name().to_string();
                 }
                 ui_state.guilds = cached.guilds;
+                ui_state.guild_folders = cached.guild_folders;
                 ui_state.dm_channels = cached.dm_channels;
                 ui_state.messages = cached.recent_messages;
                 ui_state.selected_guild_id = cached.last_guild_id;
@@ -538,6 +560,7 @@ fn main() {
                 let snap = DiskStateCache {
                     self_user: ui_state.self_user.clone(),
                     guilds: ui_state.guilds.clone(),
+                    guild_folders: ui_state.guild_folders.clone(),
                     dm_channels: ui_state.dm_channels.clone(),
                     last_guild_id: ui_state.selected_guild_id.clone(),
                     last_channel_id: ui_state.selected_channel_id.clone(),
@@ -679,6 +702,38 @@ fn main() {
                         let pressed = key_ev.state == ElementState::Pressed;
                         let mods = modifiers_from_tao(current_modifiers);
 
+                        // Global Ctrl + Alt + Shift + F Factory Reset hotkey (works anywhere!)
+                        if pressed
+                            && !key_ev.repeat
+                            && key_ev.physical_key == KeyCode::KeyF
+                            && ((mods.ctrl && mods.alt && mods.shift)
+                                || memory::ctrl_shift_alt_held())
+                        {
+                            execute_ui_action(
+                                UiAction::FactoryReset,
+                                target,
+                                &mut ui_state,
+                                &mut config,
+                                &mut accounts,
+                                &mut current_token,
+                                &mut current_profile_id,
+                                &mut gateway,
+                                &mut remote_auth,
+                                &mut popup_webview,
+                                &mut renderer,
+                                &mut images,
+                                &mut stripped_game_mode,
+                                &mut prefetched_channels,
+                                &rt_handle,
+                                &proxy,
+                                &base_dir,
+                                &main_window,
+                                main_hwnd,
+                            );
+                            needs_redraw = true;
+                            return;
+                        }
+
                         if pressed && mods.ctrl {
                             match key_ev.physical_key {
                                 KeyCode::KeyC => {
@@ -815,6 +870,7 @@ fn main() {
                 AppEvent::RestHydrated {
                     self_user,
                     guilds,
+                    guild_folders,
                     dm_channels,
                     relationships,
                 } => {
@@ -828,6 +884,11 @@ fn main() {
                     if let Some(gs) = guilds.filter(|g| !g.is_empty()) {
                         if ui_state.guilds.is_empty() {
                             ui_state.guilds = gs;
+                        }
+                    }
+                    if let Some(folders) = guild_folders.filter(|f| !f.is_empty()) {
+                        if ui_state.guild_folders.is_empty() {
+                            ui_state.guild_folders = folders;
                         }
                     }
                     if let Some(dms) = dm_channels {
@@ -884,15 +945,31 @@ fn main() {
                             == Some(guild_id.as_str())
                             && ui_state.selected_channel_id.is_none();
                         if need_select {
-                            if let Some(ch) = g.channels.iter().find(|c| c.is_text_like()) {
+                            let target_ch = g
+                                .channels
+                                .iter()
+                                .find(|c| {
+                                    c.kind == 0
+                                        && matches!(
+                                            c.name.to_ascii_lowercase().as_str(),
+                                            "general" | "chat" | "lobby" | "main"
+                                        )
+                                })
+                                .or_else(|| g.channels.iter().find(|c| c.kind == 0))
+                                .or_else(|| g.channels.iter().find(|c| c.is_text_like()));
+                            if let Some(ch) = target_ch {
                                 let cid = ch.id.clone();
                                 ui_state.selected_channel_id = Some(cid.clone());
+                                ui_state
+                                    .last_channel_by_guild
+                                    .insert(guild_id.clone(), cid.clone());
                                 if let Some(tok) = current_token.clone() {
                                     let self_uid = ui_state
                                         .self_user
                                         .as_ref()
                                         .map(|u| u.id.clone())
                                         .unwrap_or_default();
+                                    ui_state.loading_channels.insert(cid.clone());
                                     fetch_channel_messages(
                                         &rt_handle,
                                         &proxy,
@@ -1031,8 +1108,13 @@ fn main() {
                             ui_state.login_error = None;
                             ui_state.login_status = None;
                             ui_state.guilds.clear();
+                            ui_state.guild_folders.clear();
+                            ui_state.expanded_folders.clear();
                             ui_state.dm_channels.clear();
                             ui_state.messages.clear();
+                            ui_state.channel_errors.clear();
+                            ui_state.loading_channels.clear();
+                            ui_state.last_channel_by_guild.clear();
                             prefetched_channels.clear();
 
                             start_gateway(
@@ -1052,25 +1134,39 @@ fn main() {
                 }
                 AppEvent::MessagesLoaded {
                     channel_id,
-                    messages,
+                    result,
                     prepend,
                 } => {
                     ui_state.loading_channels.remove(&channel_id);
-                    for m in &messages {
-                        ui_state.users.insert(m.author.id.clone(), m.author.clone());
-                    }
-                    let entry = ui_state.messages.entry(channel_id.clone()).or_default();
-                    if prepend {
-                        let mut combined = messages;
-                        combined.append(entry);
-                        if combined.len() > 250 {
-                            combined.truncate(250);
+                    match result {
+                        Ok(messages) => {
+                            ui_state.channel_errors.remove(&channel_id);
+                            for m in &messages {
+                                ui_state.users.insert(m.author.id.clone(), m.author.clone());
+                            }
+                            let entry = ui_state.messages.entry(channel_id.clone()).or_default();
+                            if prepend {
+                                let mut combined = messages;
+                                combined.append(entry);
+                                if combined.len() > 250 {
+                                    combined.truncate(250);
+                                }
+                                *entry = combined;
+                            } else {
+                                *entry = messages;
+                                if ui_state.selected_channel_id.as_deref()
+                                    == Some(channel_id.as_str())
+                                {
+                                    ui_state.scroll_to_bottom = true;
+                                }
+                            }
                         }
-                        *entry = combined;
-                    } else {
-                        *entry = messages;
-                        if ui_state.selected_channel_id.as_deref() == Some(channel_id.as_str()) {
-                            ui_state.scroll_to_bottom = true;
+                        Err(err) => {
+                            if !prepend {
+                                ui_state.channel_errors.insert(channel_id, err);
+                            } else {
+                                ui_state.notify_banner(format!("Could not load older messages: {err}"));
+                            }
                         }
                     }
                     needs_redraw = true;
@@ -1292,15 +1388,17 @@ fn spawn_rest_hydration(
 ) {
     let px = proxy.clone();
     rt.spawn(async move {
-        let (me, guilds, dms, rels) = tokio::join!(
+        let (me, guilds, folders, dms, rels) = tokio::join!(
             api::fetch_me(&token),
             api::fetch_guilds(&token),
+            api::fetch_guild_folders(&token),
             api::fetch_dm_channels(&token),
             api::fetch_relationships(&token),
         );
         let _ = px.send_event(AppEvent::RestHydrated {
             self_user: me.ok(),
             guilds: guilds.ok(),
+            guild_folders: folders.ok(),
             dm_channels: dms.ok(),
             relationships: rels.ok(),
         });
@@ -1318,15 +1416,13 @@ fn fetch_channel_messages(
 ) {
     let px = proxy.clone();
     rt.spawn(async move {
-        if let Ok(msgs) =
-            api::fetch_messages(&token, &channel_id, before_id.as_deref(), 50, &self_uid).await
-        {
-            let _ = px.send_event(AppEvent::MessagesLoaded {
-                channel_id,
-                messages: msgs,
-                prepend,
-            });
-        }
+        let result =
+            api::fetch_messages(&token, &channel_id, before_id.as_deref(), 50, &self_uid).await;
+        let _ = px.send_event(AppEvent::MessagesLoaded {
+            channel_id,
+            result,
+            prepend,
+        });
     });
 }
 
@@ -1366,13 +1462,22 @@ fn handle_gateway_event(
                 );
                 let _ = accounts.save_to(base_dir);
             }
-            ui.users = snap.users;
+            ui.users.extend(snap.users);
             ui.users
                 .insert(snap.self_user.id.clone(), snap.self_user.clone());
-            ui.presences = snap.presences;
-            ui.guilds = snap.guilds;
-            ui.dm_channels = snap.dm_channels;
-            ui.relationships = snap.relationships;
+            ui.presences.extend(snap.presences);
+            if !snap.guilds.is_empty() {
+                ui.guilds = snap.guilds;
+            }
+            if !snap.guild_folders.is_empty() {
+                ui.guild_folders = snap.guild_folders;
+            }
+            if !snap.dm_channels.is_empty() {
+                ui.dm_channels = snap.dm_channels;
+            }
+            if !snap.relationships.is_empty() {
+                ui.relationships = snap.relationships;
+            }
 
             let mut rs = ReadStateTracker::default();
             for (cid, (last_id, mentions)) in snap.read_states {
@@ -1391,23 +1496,32 @@ fn handle_gateway_event(
                     ui.selected_guild_id = None;
                     ui.selected_channel_id = Some(dm.id.clone());
                 } else if let Some(g) = ui.guilds.first() {
-                    if let Some(ch) = g.channels.iter().find(|c| c.is_text_like()) {
+                    if let Some(ch) = g.channels.iter().find(|c| c.kind == 0).or_else(|| g.channels.iter().find(|c| c.is_text_like())) {
                         ui.selected_guild_id = Some(g.id.clone());
                         ui.selected_channel_id = Some(ch.id.clone());
                     }
                 }
             }
+            // Only fetch messages on READY if the active channel isn't already populated
+            // (prevents visible feed refresh/scroll jumps if Gateway reconnects!)
             if let (Some(cid), Some(tok)) = (ui.selected_channel_id.clone(), token) {
-                ui.loading_channels.insert(cid.clone());
-                fetch_channel_messages(
-                    rt,
-                    proxy,
-                    tok.to_string(),
-                    cid,
-                    None,
-                    false,
-                    snap.self_user.id,
-                );
+                if !ui.messages.contains_key(&cid) && !ui.loading_channels.contains(&cid) {
+                    ui.loading_channels.insert(cid.clone());
+                    fetch_channel_messages(
+                        rt,
+                        proxy,
+                        tok.to_string(),
+                        cid,
+                        None,
+                        false,
+                        snap.self_user.id,
+                    );
+                }
+            }
+        }
+        GatewayEvent::GuildFoldersUpdated(folders) => {
+            if !folders.is_empty() {
+                ui.guild_folders = folders;
             }
         }
         GatewayEvent::MessageCreate { message, ping } => {
@@ -1457,6 +1571,8 @@ fn handle_gateway_event(
             message_id,
             content,
             edited_timestamp,
+            embeds,
+            components,
         } => {
             if let Some(list) = ui.messages.get_mut(&channel_id) {
                 if let Some(m) = list.iter_mut().find(|m| m.id == message_id) {
@@ -1465,6 +1581,12 @@ fn handle_gateway_event(
                     }
                     if edited_timestamp.is_some() {
                         m.edited_timestamp = edited_timestamp;
+                    }
+                    if let Some(embs) = embeds {
+                        m.embeds = embs;
+                    }
+                    if let Some(comps) = components {
+                        m.components = comps;
                     }
                 }
             }
@@ -1773,8 +1895,13 @@ fn execute_ui_action(
                     *current_token = Some(tok.clone());
                     ui.show_login = false;
                     ui.guilds.clear();
+                    ui.guild_folders.clear();
+                    ui.expanded_folders.clear();
                     ui.dm_channels.clear();
                     ui.messages.clear();
+                    ui.channel_errors.clear();
+                    ui.loading_channels.clear();
+                    ui.last_channel_by_guild.clear();
                     ui.member_lists.clear();
                     ui.selected_guild_id = None;
                     ui.selected_channel_id = None;
@@ -1784,6 +1911,7 @@ fn execute_ui_action(
                         if let Some(cached) = DiskStateCache::load(base_dir, &pid) {
                             ui.self_user = cached.self_user;
                             ui.guilds = cached.guilds;
+                            ui.guild_folders = cached.guild_folders;
                             ui.dm_channels = cached.dm_channels;
                             ui.messages = cached.recent_messages;
                             ui.selected_guild_id = cached.last_guild_id;
@@ -1883,6 +2011,7 @@ fn execute_ui_action(
                     });
                 }
 
+                ui.channel_errors.remove(&channel_id);
                 if !ui.messages.contains_key(&channel_id) {
                     ui.loading_channels.insert(channel_id.clone());
                 }
@@ -2004,7 +2133,7 @@ fn execute_ui_action(
             // Instant non-blank population from local cache, then enrich from Discord REST!
             let base_user = ui.users.get(&user_id).cloned().unwrap_or(DiscordUser {
                 id: user_id.clone(),
-                username: format!("user_{}", &user_id[..user_id.len().min(6)]),
+                username: format!("user_{}", safe_prefix(&user_id, 6)),
                 global_name: None,
                 avatar: None,
                 banner: None,

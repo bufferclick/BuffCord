@@ -4,10 +4,13 @@
 //! BuffCord is active AND when stripped in Game Mode — meaning messages arriving while you
 //! game are already in memory when you tab back in (0ms restore, zero reconnect!).
 
-use crate::discord::api::{parse_channel, parse_guild, parse_message, parse_user};
+use crate::discord::api::{
+    parse_channel, parse_components, parse_guild, parse_message, parse_user,
+};
 use crate::discord::{
-    DiscordChannel, DiscordGuild, DiscordMessage, DiscordUser, MemberListRow, PresenceStatus,
-    Relationship, UserPresence,
+    parse_user_settings_proto_guild_folders, safe_prefix, DiscordChannel, DiscordEmbed,
+    DiscordGuild, DiscordMessage, DiscordUser, GuildFolder, MemberListRow, MessageComponent,
+    PresenceStatus, Relationship, UserPresence,
 };
 use flate2::{Decompress, FlushDecompress};
 use futures_util::{SinkExt, StreamExt};
@@ -39,6 +42,7 @@ pub struct PingNotification {
 pub struct ReadyData {
     pub self_user: DiscordUser,
     pub guilds: Vec<DiscordGuild>,
+    pub guild_folders: Vec<GuildFolder>,
     pub dm_channels: Vec<DiscordChannel>,
     pub relationships: Vec<Relationship>,
     pub users: HashMap<String, DiscordUser>,
@@ -50,6 +54,7 @@ pub struct ReadyData {
 pub enum GatewayEvent {
     Status(String),
     Ready(Box<ReadyData>),
+    GuildFoldersUpdated(Vec<GuildFolder>),
     MessageCreate {
         message: Box<DiscordMessage>,
         ping: Option<PingNotification>,
@@ -59,6 +64,8 @@ pub enum GatewayEvent {
         message_id: String,
         content: Option<String>,
         edited_timestamp: Option<String>,
+        embeds: Option<Vec<DiscordEmbed>>,
+        components: Option<Vec<MessageComponent>>,
     },
     MessageDelete {
         channel_id: String,
@@ -267,7 +274,7 @@ async fn run_gateway_loop<F>(
             })
             .unwrap_or_else(|| DISCORD_GATEWAY_URL.to_string());
 
-        let outcome = run_single_session(
+        let (outcome, established) = run_single_session(
             &url,
             &token,
             &mut session_id,
@@ -279,6 +286,10 @@ async fn run_gateway_loop<F>(
             &on_event,
         )
         .await;
+
+        if established {
+            backoff = Duration::from_secs(1);
+        }
 
         match outcome {
             SessionOutcome::Stopped => break,
@@ -293,7 +304,7 @@ async fn run_gateway_loop<F>(
                 backoff = Duration::from_secs(1);
             }
             SessionOutcome::Reconnect(reason) => {
-                on_event(GatewayEvent::Status(format!("Retrying ({reason})...")));
+                on_event(GatewayEvent::Status(format!("Reconnecting ({reason})...")));
             }
         }
 
@@ -326,13 +337,13 @@ async fn run_single_session<F>(
     stop_rx: &mut watch::Receiver<bool>,
     cmd_rx: &mut mpsc::UnboundedReceiver<GatewayCommand>,
     on_event: &Arc<F>,
-) -> SessionOutcome
+) -> (SessionOutcome, bool)
 where
     F: Fn(GatewayEvent) + Send + Sync + 'static,
 {
     let mut req = match url.into_client_request() {
         Ok(r) => r,
-        Err(e) => return SessionOutcome::Reconnect(format!("bad url: {e}")),
+        Err(e) => return (SessionOutcome::Reconnect(format!("bad url: {e}")), false),
     };
     if let Ok(origin) = "https://discord.com".parse() {
         req.headers_mut().insert("Origin", origin);
@@ -343,16 +354,16 @@ where
 
     let ws = match connect_async(req).await {
         Ok((stream, _)) => stream,
-        Err(e) => return SessionOutcome::Reconnect(format!("net: {e}")),
+        Err(e) => return (SessionOutcome::Reconnect(format!("net: {e}")), false),
     };
     on_event(GatewayEvent::Status("Authenticating...".to_string()));
 
     let (mut write, mut read) = ws.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
 
     let writer_task = tokio::spawn(async move {
-        while let Some(txt) = out_rx.recv().await {
-            if write.send(Message::Text(txt.into())).await.is_err() {
+        while let Some(msg) = out_rx.recv().await {
+            if write.send(msg).await.is_err() {
                 break;
             }
         }
@@ -361,6 +372,7 @@ where
     let seq_atomic = Arc::new(AtomicU64::new(last_seq.unwrap_or(0)));
     let has_seq = Arc::new(AtomicBool::new(last_seq.is_some()));
     let mut hb_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut established = false;
 
     // Persistent zlib-stream inflater for the lifetime of this WebSocket session
     let mut inflater = Decompress::new(true);
@@ -374,19 +386,24 @@ where
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     GatewayCommand::SubscribeGuild { guild_id, channel_id } => {
+                        // Modern OP 37 (GUILD_SUBSCRIPTIONS_BULK) matching capabilities: 30717
+                        // (legacy OP 14 can trigger disconnects on modern Discord Gateway sessions)
                         let payload = json!({
-                            "op": 14,
+                            "op": 37,
                             "d": {
-                                "guild_id": guild_id,
-                                "typing": true,
-                                "threads": true,
-                                "activities": true,
-                                "channels": {
-                                    channel_id: [[0, 99]]
+                                "subscriptions": {
+                                    guild_id: {
+                                        "typing": true,
+                                        "threads": true,
+                                        "activities": true,
+                                        "channels": {
+                                            channel_id: [[0, 99]]
+                                        }
+                                    }
                                 }
                             }
                         });
-                        let _ = out_tx.send(payload.to_string());
+                        let _ = out_tx.send(Message::Text(payload.to_string().into()));
                     }
                     GatewayCommand::UpdatePresence(status) => {
                         let s = match status {
@@ -404,7 +421,7 @@ where
                                 "afk": false
                             }
                         });
-                        let _ = out_tx.send(payload.to_string());
+                        let _ = out_tx.send(Message::Text(payload.to_string().into()));
                     }
                 }
             }
@@ -428,13 +445,17 @@ where
                         compressed_buf.clear();
                         decompressed
                     }
+                    Ok(Message::Ping(p)) => {
+                        let _ = out_tx.send(Message::Pong(p));
+                        continue;
+                    }
                     Ok(Message::Close(cf)) => {
                         let code_info = if let Some(frame) = cf {
                             let code: u16 = frame.code.into();
                             if matches!(code, 4004 | 4010 | 4011 | 4013 | 4014) {
                                 break SessionOutcome::AuthRejected;
                             }
-                            if matches!(code, 4007 | 4009) {
+                            if matches!(code, 4003 | 4007 | 4009) {
                                 break SessionOutcome::ResetAndReconnect;
                             }
                             format!("close {code}")
@@ -464,7 +485,8 @@ where
                             .get("d")
                             .and_then(|d| d.get("heartbeat_interval"))
                             .and_then(Value::as_u64)
-                            .unwrap_or(41_250);
+                            .unwrap_or(41_250)
+                            .clamp(5_000, 120_000);
 
                         if let Some(old) = hb_task.take() {
                             old.abort();
@@ -473,18 +495,22 @@ where
                         let hb_seq = Arc::clone(&seq_atomic);
                         let hb_has = Arc::clone(&has_seq);
                         hb_task = Some(tokio::spawn(async move {
-                            let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
-                            ticker.tick().await;
+                            // Send an early jittered first heartbeat, then every interval_ms
+                            let first_delay = (interval_ms / 4).min(8_000);
+                            tokio::time::sleep(Duration::from_millis(first_delay)).await;
                             loop {
-                                ticker.tick().await;
                                 let d = if hb_has.load(Ordering::Relaxed) {
                                     Value::from(hb_seq.load(Ordering::Relaxed))
                                 } else {
                                     Value::Null
                                 };
-                                if hb_tx.send(json!({ "op": 1, "d": d }).to_string()).is_err() {
+                                if hb_tx
+                                    .send(Message::Text(json!({ "op": 1, "d": d }).to_string().into()))
+                                    .is_err()
+                                {
                                     break;
                                 }
+                                tokio::time::sleep(Duration::from_millis(interval_ms)).await;
                             }
                         }));
 
@@ -497,7 +523,7 @@ where
                                     "seq": seq
                                 }
                             });
-                            let _ = out_tx.send(resume.to_string());
+                            let _ = out_tx.send(Message::Text(resume.to_string().into()));
                         } else {
                             let identify = json!({
                                 "op": 2,
@@ -527,7 +553,7 @@ where
                                     }
                                 }
                             });
-                            let _ = out_tx.send(identify.to_string());
+                            let _ = out_tx.send(Message::Text(identify.to_string().into()));
                         }
                     }
                     1 => {
@@ -536,7 +562,7 @@ where
                         } else {
                             Value::Null
                         };
-                        let _ = out_tx.send(json!({ "op": 1, "d": d }).to_string());
+                        let _ = out_tx.send(Message::Text(json!({ "op": 1, "d": d }).to_string().into()));
                     }
                     7 => break SessionOutcome::Reconnect("op7".to_string()),
                     9 => {
@@ -549,6 +575,12 @@ where
                     }
                     0 => {
                         let t = val.get("t").and_then(Value::as_str).unwrap_or_default();
+                        if t == "READY" || t == "RESUMED" {
+                            established = true;
+                            if t == "RESUMED" {
+                                on_event(GatewayEvent::Status("Connected".to_string()));
+                            }
+                        }
                         let Some(d) = val.get("d") else {
                             continue;
                         };
@@ -564,14 +596,14 @@ where
         hb.abort();
     }
     writer_task.abort();
-    outcome
+    (outcome, established)
 }
 
 /// Decompresses a complete Discord `zlib-stream` packet (ending in `00 00 FF FF`),
-/// draining ALL output chunks even after `consumed == input.len()` so multi-megabyte
-/// `READY` payloads are never truncated!
+/// draining ALL buffered output until `miniz_oxide` reports zero progress (`delta_in == 0 &&
+/// delta_out == 0`) or `Status::StreamEnd`, preventing early-break stream desyncs!
 fn inflate_zlib_packet(inflater: &mut Decompress, input: &[u8]) -> Option<String> {
-    let mut output = Vec::with_capacity(input.len() * 4);
+    let mut output = Vec::with_capacity(input.len().saturating_mul(4).max(1024));
     let mut chunk = [0u8; 32 * 1024];
     let mut consumed = 0usize;
 
@@ -586,9 +618,6 @@ fn inflate_zlib_packet(inflater: &mut Decompress, input: &[u8]) -> Option<String
         consumed += delta_in;
         output.extend_from_slice(&chunk[..delta_out]);
         if matches!(status, flate2::Status::StreamEnd) {
-            break;
-        }
-        if consumed >= input.len() && delta_out < chunk.len() {
             break;
         }
         if delta_in == 0 && delta_out == 0 {
@@ -757,7 +786,7 @@ fn handle_dispatch<F>(
                         .or_else(|| users.get(uid).cloned())
                         .unwrap_or_else(|| DiscordUser {
                             id: uid.to_string(),
-                            username: format!("user-{}", &uid[..uid.len().min(6)]),
+                            username: format!("user-{}", safe_prefix(uid, 6)),
                             ..Default::default()
                         });
                     if !user.id.is_empty() {
@@ -801,16 +830,76 @@ fn handle_dispatch<F>(
                 }
             }
 
+            let mut guild_folders = d
+                .get("user_settings_proto")
+                .and_then(Value::as_str)
+                .map(parse_user_settings_proto_guild_folders)
+                .unwrap_or_default();
+
+            // Fallback to legacy JSON `user_settings.guild_folders` when present
+            if guild_folders.is_empty() {
+                if let Some(arr) = d
+                    .get("user_settings")
+                    .and_then(|us| us.get("guild_folders"))
+                    .and_then(Value::as_array)
+                {
+                    for f in arr {
+                        let guild_ids: Vec<String> = f
+                            .get("guild_ids")
+                            .and_then(Value::as_array)
+                            .map(|ids| {
+                                ids.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if guild_ids.is_empty() {
+                            continue;
+                        }
+                        let id = f.get("id").and_then(|v| {
+                            v.as_i64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                        });
+                        let name = f
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let color = f.get("color").and_then(Value::as_u64).map(|c| c as u32);
+                        guild_folders.push(GuildFolder {
+                            id,
+                            name,
+                            color,
+                            guild_ids,
+                        });
+                    }
+                }
+            }
+
             on_event(GatewayEvent::Status("Connected".to_string()));
             on_event(GatewayEvent::Ready(Box::new(ReadyData {
                 self_user,
                 guilds,
+                guild_folders,
                 dm_channels,
                 relationships,
                 users,
                 presences,
                 read_states,
             })));
+        }
+        "USER_SETTINGS_PROTO_UPDATE" => {
+            if let Some(proto_b64) = d
+                .get("settings")
+                .and_then(|s| s.get("proto"))
+                .and_then(Value::as_str)
+            {
+                let folders = parse_user_settings_proto_guild_folders(proto_b64);
+                if !folders.is_empty() {
+                    on_event(GatewayEvent::GuildFoldersUpdated(folders));
+                }
+            }
         }
         "READY_SUPPLEMENTAL" => {
             if let Some(mp) = d.get("merged_presences") {
@@ -864,12 +953,24 @@ fn handle_dispatch<F>(
                 .get("edited_timestamp")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let embeds = if d.get("embeds").is_some() {
+                Some(parse_message(d, &local.self_user_id).embeds)
+            } else {
+                None
+            };
+            let components = if d.get("components").is_some() {
+                Some(parse_components(d.get("components")))
+            } else {
+                None
+            };
             if !channel_id.is_empty() && !message_id.is_empty() {
                 on_event(GatewayEvent::MessageUpdate {
                     channel_id,
                     message_id,
                     content,
                     edited_timestamp,
+                    embeds,
+                    components,
                 });
             }
         }
@@ -1124,5 +1225,38 @@ mod tests {
         let p2 = compress_sync_packet(&mut comp, p2_raw.as_bytes());
         let out2 = inflate_zlib_packet(&mut decomp, &p2).expect("second packet must stay synced");
         assert_eq!(out2, p2_raw);
+    }
+
+    #[test]
+    fn inflate_many_mixed_packets_stays_synced() {
+        let mut comp = Compress::new(Compression::default(), true);
+        let mut decomp = Decompress::new(true);
+
+        // Mix of tiny, medium, huge compressible, and pseudo-random incompressible packets
+        let mut pseudo_random = String::with_capacity(65_536);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for _ in 0..65_536 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let ch = (b'a' + ((seed >> 33) % 26) as u8) as char;
+            pseudo_random.push(ch);
+        }
+
+        let payloads = vec![
+            r#"{"op":10,"d":{"heartbeat_interval":41250}}"#.to_string(),
+            format!("{{\"op\":0,\"t\":\"READY\",\"pad\":\"{}\"}}", "xyz12345".repeat(45_000)),
+            format!("{{\"op\":0,\"t\":\"READY_SUPPLEMENTAL\",\"rnd\":\"{pseudo_random}\"}}"),
+            r#"{"op":11}"#.to_string(),
+            format!("{{\"op\":0,\"t\":\"MESSAGE_CREATE\",\"c\":\"{}\"}}", "hello world ".repeat(3_000)),
+            r#"{"op":0,"t":"TYPING_START","d":{"channel_id":"1"}}"#.to_string(),
+            format!("{{\"op\":0,\"t\":\"GUILD_MEMBER_LIST_UPDATE\",\"rnd\":\"{pseudo_random}\"}}"),
+        ];
+
+        for (i, raw) in payloads.iter().enumerate() {
+            let compressed = compress_sync_packet(&mut comp, raw.as_bytes());
+            assert!(compressed.ends_with(&ZLIB_SUFFIX), "packet {i} missing sync flush");
+            let decoded = inflate_zlib_packet(&mut decomp, &compressed)
+                .unwrap_or_else(|| panic!("packet {i} failed to inflate"));
+            assert_eq!(&decoded, raw, "packet {i} mismatch");
+        }
     }
 }
