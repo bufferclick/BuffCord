@@ -190,6 +190,7 @@ pub struct BuffCordUiState {
 
     // Popouts & Panels
     pub active_profile: Option<DiscordProfile>,
+    pub lightbox_image_url: Option<String>,
     pub show_account_menu: bool,
     pub show_status_menu: bool,
     pub show_settings: bool,
@@ -287,6 +288,7 @@ impl BuffCordUiState {
             last_typing_sent: None,
 
             active_profile: None,
+            lightbox_image_url: None,
             show_account_menu: false,
             show_status_menu: false,
             show_settings: false,
@@ -357,6 +359,25 @@ fn is_factory_reset_chord_held(ctx: &egui::Context) -> bool {
         || crate::memory::ctrl_shift_alt_held()
 }
 
+fn visible_image_texture<F>(
+    ui: &Ui,
+    images: &mut ImageCache,
+    url: &str,
+    kind: ImageKind,
+    expected_rect: Rect,
+    rt: &tokio::runtime::Handle,
+    on_image: &F,
+) -> Option<egui::TextureHandle>
+where
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
+{
+    if ui.is_rect_visible(expected_rect) {
+        images.get_or_request(url, kind, rt, on_image.clone()).cloned()
+    } else {
+        images.get_cached(url, kind).cloned()
+    }
+}
+
 /// Renders one complete frame of BuffCord and returns any emitted `UiAction`s.
 pub fn render_app<F>(
     ctx: &egui::Context,
@@ -393,7 +414,9 @@ where
 
     // ESC closes overlays cleanly (just like official Discord)
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        if state.active_profile.is_some() {
+        if state.lightbox_image_url.is_some() {
+            state.lightbox_image_url = None;
+        } else if state.active_profile.is_some() {
             state.active_profile = None;
         } else if state.show_account_menu || state.show_status_menu {
             state.show_account_menu = false;
@@ -459,6 +482,9 @@ where
     if state.active_profile.is_some() {
         render_profile_card_overlay(ctx, state, images, rt, on_image, &mut actions);
     }
+    if state.lightbox_image_url.is_some() {
+        render_image_lightbox_overlay(ctx, state, images, rt, on_image, &mut actions);
+    }
 
     actions
 }
@@ -516,7 +542,7 @@ fn render_top_bar(ctx: &egui::Context, state: &mut BuffCordUiState, actions: &mu
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(8, 2))
                     .show(ui, |ui| {
-                        ui.horizontal_centered(|ui| {
+                        ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             let (dot_r, _) =
                                 ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
@@ -798,15 +824,11 @@ fn render_guild_rail<F>(
                                         }
                                         mentions += state.read_state.mentions(cid);
                                     }
+                                    let expected_icon = Rect::from_min_size(ui.cursor().min, vec2(68.0, 44.0));
                                     let tex = item.icon_url.as_deref().and_then(|url| {
-                                        images
-                                            .get_or_request(
-                                                url,
-                                                ImageKind::ServerIcon,
-                                                rt,
-                                                on_image.clone(),
-                                            )
-                                            .cloned()
+                                        visible_image_texture(
+                                            ui, images, url, ImageKind::ServerIcon, expected_icon, rt, on_image,
+                                        )
                                     });
                                     let resp = paint_guild_pill(
                                         ui,
@@ -862,15 +884,11 @@ fn render_guild_rail<F>(
                                 Vec::new();
                             for gid in folder.guild_ids.iter().take(4) {
                                 if let Some(item) = guild_map.get(gid) {
+                                    let expected_icon = Rect::from_min_size(ui.cursor().min, vec2(44.0, 44.0));
                                     let tex = item.icon_url.as_deref().and_then(|url| {
-                                        images
-                                            .get_or_request(
-                                                url,
-                                                ImageKind::ServerIcon,
-                                                rt,
-                                                on_image.clone(),
-                                            )
-                                            .cloned()
+                                        visible_image_texture(
+                                            ui, images, url, ImageKind::ServerIcon, expected_icon, rt, on_image,
+                                        )
                                     });
                                     mini_items.push((tex, item.initials.clone()));
                                 }
@@ -963,17 +981,16 @@ fn render_guild_rail<F>(
                                                         }
                                                         mentions += state.read_state.mentions(cid);
                                                     }
-                                                    let tex =
-                                                        item.icon_url.as_deref().and_then(|url| {
-                                                            images
-                                                                .get_or_request(
-                                                                    url,
-                                                                    ImageKind::ServerIcon,
-                                                                    rt,
-                                                                    on_image.clone(),
-                                                                )
-                                                                .cloned()
-                                                        });
+                                                    let expected_icon = Rect::from_min_size(
+                                                        ui.cursor().min,
+                                                        vec2(44.0, 44.0),
+                                                    );
+                                                    let tex = item.icon_url.as_deref().and_then(|url| {
+                                                        visible_image_texture(
+                                                            ui, images, url, ImageKind::ServerIcon,
+                                                            expected_icon, rt, on_image,
+                                                        )
+                                                    });
                                                     let resp = paint_folder_child_guild(
                                                         ui,
                                                         selected,
@@ -1733,13 +1750,17 @@ fn render_dm_sidebar_body<F>(
             )
         };
 
+        let row_h = 42.0;
+        let expected_row = Rect::from_min_size(
+            ui.cursor().min,
+            vec2(ui.available_width(), row_h),
+        );
         let av_tex = av_url.as_deref().and_then(|url| {
-            images
-                .get_or_request(url, ImageKind::Avatar, rt, on_image.clone())
-                .cloned()
+            visible_image_texture(
+                ui, images, url, ImageKind::Avatar, expected_row, rt, on_image,
+            )
         });
 
-        let row_h = 42.0;
         let (rect, resp) =
             ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -2389,7 +2410,7 @@ fn render_chat_view<F>(
                             .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                             .inner_margin(Margin::symmetric(8, 4))
                             .show(ui, |ui| {
-                                ui.horizontal_centered(|ui| {
+                                ui.horizontal(|ui| {
                                     let resp = ui.add(
                                         TextEdit::singleline(&mut state.search_query)
                                             .frame(false)
@@ -2513,7 +2534,7 @@ fn render_chat_view<F>(
                     .fill(Color32::from_rgb(0x16, 0x2B, 0x1E))
                     .inner_margin(Margin::symmetric(16, 8))
                     .show(ui, |ui| {
-                        ui.horizontal_centered(|ui| {
+                        ui.horizontal(|ui| {
                             let secs = state
                                 .call_started_at
                                 .map(|t| t.elapsed().as_secs())
@@ -2839,7 +2860,7 @@ fn render_message_row<F>(
                     ui.spacing_mut().item_spacing.y = 3.0;
 
                     if !grouped {
-                        ui.horizontal_centered(|ui| {
+                        ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let name_resp = ui
                                 .add(
@@ -2951,7 +2972,7 @@ fn render_message_row<F>(
                                     Color32::WHITE,
                                 );
                                 if iresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                    actions.push(UiAction::OpenUrl(att.url.clone()));
+                                    state.lightbox_image_url = Some(att.url.clone());
                                 }
                             } else {
                                 ui.label(
@@ -2967,7 +2988,7 @@ fn render_message_row<F>(
                                 .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                                 .inner_margin(Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
-                                    ui.horizontal_centered(|ui| {
+                                    ui.horizontal(|ui| {
                                         let (ir, _) = ui.allocate_exact_size(
                                             vec2(16.0, 16.0),
                                             Sense::hover(),
@@ -3283,7 +3304,7 @@ fn render_discord_embed<F>(
                                 );
                             }
                             if let Some(a) = &emb.author_name {
-                                ui.horizontal_centered(|ui| {
+                                ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     if let Some(a_icon) = &emb.author_icon_url {
                                         if let Some(tex) = images
@@ -3359,6 +3380,7 @@ fn render_discord_embed<F>(
                         ui.add_space(8.0);
                         render_thumbnail_image(
                             ui,
+                            state,
                             thumb_url,
                             80.0,
                             None,
@@ -3445,7 +3467,7 @@ fn render_discord_embed<F>(
                             Color32::WHITE,
                         );
                         if iresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                            actions.push(UiAction::OpenUrl(img_url.clone()));
+                            state.lightbox_image_url = Some(img_url.clone());
                         }
                     }
                 }
@@ -3453,7 +3475,7 @@ fn render_discord_embed<F>(
                 // Footer + Timestamp
                 if emb.footer_text.is_some() || emb.timestamp.is_some() {
                     ui.add_space(4.0);
-                    ui.horizontal_centered(|ui| {
+                    ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if let Some(fi) = &emb.footer_icon_url {
                             if let Some(tex) = images
@@ -3508,6 +3530,7 @@ fn render_discord_embed<F>(
 #[allow(clippy::too_many_arguments)]
 fn render_thumbnail_image<F>(
     ui: &mut Ui,
+    state: &mut BuffCordUiState,
     url: &str,
     size: f32,
     alt: Option<&str>,
@@ -3542,7 +3565,7 @@ fn render_thumbnail_image<F>(
             iresp
         };
         if iresp.clicked() {
-            actions.push(UiAction::OpenUrl(url.to_string()));
+            state.lightbox_image_url = Some(url.to_string());
         }
     } else {
         let (ir, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
@@ -3750,6 +3773,7 @@ fn render_message_component<F>(
                 let url = resolve_component_media_url(media.best_url(), attachments);
                 render_thumbnail_image(
                     ui,
+                    state,
                     &url,
                     80.0,
                     description.as_deref(),
@@ -3869,7 +3893,7 @@ fn render_message_component<F>(
                 .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
+                    ui.horizontal(|ui| {
                         let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                         paint_icon(ui.painter(), ir, VectorIcon::Paperclip, theme.text_link);
                         if ui
@@ -4056,7 +4080,7 @@ fn render_composer_dock(
             })
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
+                ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("Replying to {author_name}"))
                             .size(12.0)
@@ -4102,7 +4126,7 @@ fn render_composer_dock(
             })
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
+                ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Editing message — press ESC to cancel")
                             .size(12.0)
@@ -4130,7 +4154,7 @@ fn render_composer_dock(
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::symmetric(10, 5))
             .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
+                ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("Attached: {fname}"))
                             .size(12.0)
@@ -4155,7 +4179,7 @@ fn render_composer_dock(
         .stroke(Stroke::new(1.0_f32, theme.border_subtle))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
+            ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
 
                 if icon_button(
@@ -4355,11 +4379,20 @@ fn render_friends_view<F>(
                             .get(&rel.user.id)
                             .map(|p| p.status)
                             .unwrap_or(PresenceStatus::Offline);
+                        let expected_card = Rect::from_min_size(
+                            ui.cursor().min,
+                            vec2(ui.available_width(), 76.0),
+                        );
                         let av_tex = rel.user.avatar_url(64).and_then(|url| {
-                            images
-                                .get_or_request(&url, ImageKind::Avatar, rt, on_image.clone())
-                                .cloned()
+                            visible_image_texture(
+                                ui, images, &url, ImageKind::Avatar, expected_card, rt, on_image,
+                            )
                         });
+                        let card_response = ui.interact(
+                            expected_card,
+                            Id::new(("bc_friend_card", rel.user.id.as_str())),
+                            Sense::click(),
+                        );
 
                         Frame::new()
                             .fill(theme.bg_secondary)
@@ -4367,7 +4400,7 @@ fn render_friends_view<F>(
                             .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                             .inner_margin(Margin::symmetric(12, 10))
                             .show(ui, |ui| {
-                                ui.horizontal_centered(|ui| {
+                                ui.horizontal(|ui| {
                                     if paint_avatar(
                                         ui,
                                         34.0,
@@ -4439,6 +4472,9 @@ fn render_friends_view<F>(
                                     });
                                 });
                             });
+                        if card_response.clicked() && rel.kind == 1 {
+                            actions.push(UiAction::OpenDmWithUser(rel.user.id.clone()));
+                        }
                         ui.add_space(6.0);
                     }
                 });
@@ -4518,7 +4554,7 @@ fn render_quests_view(ui: &mut Ui, state: &mut BuffCordUiState, actions: &mut Ve
                             .inner_margin(Margin::same(16))
                             .show(ui, |ui| {
                                 ui.vertical(|ui| {
-                                    ui.horizontal_centered(|ui| {
+                                    ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(&q.title)
                                                 .strong()
@@ -4589,7 +4625,7 @@ fn render_settings_view(
         )
         .show(ctx, |ui| {
             ui.vertical(|ui| {
-                ui.horizontal_centered(|ui| {
+                ui.horizontal(|ui| {
                     let (ir, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
                     ui.painter()
                         .rect_filled(ir, CornerRadius::same(5), theme.accent);
@@ -4691,7 +4727,7 @@ fn render_settings_view(
         )
         .show(ctx, |ui| {
             // Top bar with active tab title + official circular ESC close button
-            ui.horizontal_centered(|ui| {
+            ui.horizontal(|ui| {
                 let title = match state.settings_tab {
                     SettingsTab::Plugins => "Plugins",
                     SettingsTab::GameMode => "Game Mode & RAM Engine",
@@ -4870,7 +4906,7 @@ fn render_settings_plugins(
         .stroke(Stroke::new(1.0_f32, theme.border_subtle))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
+            ui.horizontal(|ui| {
                 let (sr, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
                 paint_icon(ui.painter(), sr, VectorIcon::Search, theme.text_muted);
                 ui.add(
@@ -5086,7 +5122,7 @@ fn setting_toggle_card(
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_centered(|ui| {
+            ui.horizontal(|ui| {
                 let w = (ui.available_width() - 56.0).max(160.0);
                 ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.label(
@@ -5138,7 +5174,7 @@ fn render_settings_accounts(
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_centered(|ui| {
+                ui.horizontal(|ui| {
                     let init = acc
                         .display_name()
                         .chars()
@@ -5314,7 +5350,7 @@ fn render_settings_profile(
                     });
 
                 ui.add_space(16.0);
-                ui.horizontal_centered(|ui| {
+                ui.horizontal(|ui| {
                     if primary_button(ui, "Save Profile Changes", &theme).clicked() {
                         state.edit_profile_status = Some("Saving...".to_string());
                         actions.push(UiAction::SaveOwnProfile {
@@ -5388,14 +5424,37 @@ fn render_login_screen(
     actions: &mut Vec<UiAction>,
     factory_chord: bool,
 ) {
-    let theme = state.theme.clone();
+    // The login page is deliberately a pure black-and-white experience, independent of
+    // any saved QuickCSS / Discord theme, with the sign-in card centered in the window.
+    let mut theme = state.theme.clone();
+    theme.bg_tertiary = Color32::from_rgb(0x00, 0x00, 0x00);
+    theme.bg_secondary = Color32::from_rgb(0x00, 0x00, 0x00);
+    theme.bg_user_panel = Color32::from_rgb(0x08, 0x08, 0x08);
+    theme.bg_primary = Color32::from_rgb(0x00, 0x00, 0x00);
+    theme.bg_floating = Color32::from_rgb(0x08, 0x08, 0x08);
+    theme.bg_composer = Color32::from_rgb(0x16, 0x16, 0x16);
+    theme.bg_modifier_selected = Color32::from_rgb(0x2A, 0x2A, 0x2A);
+    theme.bg_modifier_hover = Color32::from_rgb(0x20, 0x20, 0x20);
+    theme.bg_message_hover = Color32::from_rgb(0x20, 0x20, 0x20);
+    theme.accent = Color32::WHITE;
+    theme.accent_hover = Color32::from_rgb(0xD8, 0xD8, 0xD8);
+    theme.text_header = Color32::WHITE;
+    theme.text_normal = Color32::from_rgb(0xE8, 0xE8, 0xE8);
+    theme.text_muted = Color32::from_rgb(0xA0, 0xA0, 0xA0);
+    theme.text_link = Color32::WHITE;
+    theme.mention_bg = Color32::from_rgb(0x2A, 0x2A, 0x2A);
+    theme.mention_fg = Color32::WHITE;
+    theme.border_subtle = Color32::from_rgb(0x4A, 0x4A, 0x4A);
+    theme.green = Color32::WHITE;
+    theme.yellow = Color32::WHITE;
+    theme.red = Color32::from_rgb(0xC0, 0xC0, 0xC0);
 
     egui::CentralPanel::default()
         .frame(Frame::new().fill(theme.bg_tertiary))
         .show(ctx, |ui| {
             ui.centered_and_justified(|ui| {
                 Frame::new()
-                    .fill(Color32::from_rgb(0x1E, 0x1F, 0x25))
+                    .fill(Color32::from_rgb(0x08, 0x08, 0x08))
                     .corner_radius(CornerRadius::same(12))
                     .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                     .inner_margin(Margin::same(32))
@@ -5408,7 +5467,7 @@ fn render_login_screen(
                                 vec2(410.0, 0.0),
                                 Layout::top_down(Align::Min),
                                 |ui| {
-                                    ui.horizontal_centered(|ui| {
+                                    ui.horizontal(|ui| {
                                         let (ir, _) = ui.allocate_exact_size(
                                             vec2(26.0, 26.0),
                                             Sense::hover(),
@@ -5422,7 +5481,7 @@ fn render_login_screen(
                                             ui.painter(),
                                             ir.shrink(6.0),
                                             VectorIcon::Lightning,
-                                            Color32::WHITE,
+                                            Color32::BLACK,
                                         );
                                         ui.label(
                                             RichText::new("BuffCord")
@@ -5587,7 +5646,7 @@ fn render_login_screen(
                                         ui.label(
                                             RichText::new(st)
                                                 .size(12.0)
-                                                .color(Color32::from_rgb(0x57, 0xF2, 0x87)),
+                                                .color(theme.text_header),
                                         );
                                     }
                                     if let Some(err) = &state.login_error {
@@ -5771,7 +5830,7 @@ fn render_account_switcher_popout(
                 .show(ui, |ui| {
                     ui.set_width(236.0);
                     ui.vertical(|ui| {
-                        ui.horizontal_centered(|ui| {
+                        ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("SWITCH ACCOUNTS")
                                     .strong()
@@ -5931,7 +5990,7 @@ fn render_pins_popout(ctx: &egui::Context, state: &mut BuffCordUiState) {
                     ui.set_width(380.0);
                     ui.set_max_height(460.0);
                     ui.vertical(|ui| {
-                        ui.horizontal_centered(|ui| {
+                        ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Pinned Messages")
                                     .strong()
@@ -6023,7 +6082,7 @@ fn render_search_popout(ctx: &egui::Context, state: &mut BuffCordUiState) {
                     ui.set_width(390.0);
                     ui.set_max_height(460.0);
                     ui.vertical(|ui| {
-                        ui.horizontal_centered(|ui| {
+                        ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!("Search: \"{}\"", state.search_query))
                                     .strong()
@@ -6090,6 +6149,81 @@ fn render_search_popout(ctx: &egui::Context, state: &mut BuffCordUiState) {
         });
 }
 
+fn render_image_lightbox_overlay<F>(
+    ctx: &egui::Context,
+    state: &mut BuffCordUiState,
+    images: &mut ImageCache,
+    rt: &tokio::runtime::Handle,
+    on_image: &F,
+    actions: &mut Vec<UiAction>,
+) where
+    F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
+{
+    let theme = state.theme.clone();
+    let Some(url) = state.lightbox_image_url.clone() else {
+        return;
+    };
+    let screen = ctx.screen_rect();
+    Area::new(Id::new("bc_image_lightbox_backdrop"))
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, response) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(220));
+            if response.clicked() {
+                state.lightbox_image_url = None;
+            }
+        });
+
+    let max_w = (screen.width() - 72.0).clamp(220.0, 1120.0);
+    let max_h = (screen.height() - 160.0).clamp(160.0, 760.0);
+    let card_w = max_w.min(screen.width() - 32.0);
+    let card_h = (max_h + 58.0).min(screen.height() - 32.0);
+    let pos = pos2((screen.center().x - card_w * 0.5).max(16.0),
+                   (screen.center().y - card_h * 0.5).max(16.0));
+    Area::new(Id::new("bc_image_lightbox"))
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(Color32::from_rgb(16, 16, 18))
+                .stroke(Stroke::new(1.0, theme.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(card_w - 24.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Image preview").strong().color(theme.text_header));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if secondary_button(ui, "Close  ×", &theme).clicked() {
+                                state.lightbox_image_url = None;
+                            }
+                            if secondary_button(ui, "Open Original in Browser", &theme).clicked() {
+                                actions.push(UiAction::OpenUrl(url.clone()));
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    if let Some(tex) = images
+                        .get_or_request(&url, ImageKind::Lightbox, rt, on_image.clone())
+                        .cloned()
+                    {
+                        let size = tex.size_vec2();
+                        let scale = (max_w / size.x.max(1.0)).min(max_h / size.y.max(1.0)).min(1.0);
+                        let shown = size * scale;
+                        ui.add(egui::Image::new((tex.id(), shown)));
+                    } else {
+                        ui.allocate_ui(vec2(card_w - 48.0, max_h), |ui| {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(RichText::new("Loading full-size image…").color(theme.text_muted));
+                            });
+                        });
+                    }
+                });
+        });
+}
+
 fn render_profile_card_overlay<F>(
     ctx: &egui::Context,
     state: &mut BuffCordUiState,
@@ -6144,6 +6278,10 @@ fn render_profile_card_overlay<F>(
                 .stroke(Stroke::new(1.0_f32, theme.border_subtle))
                 .show(ui, |ui| {
                     ui.set_width(card_w);
+                    ScrollArea::vertical()
+                        .id_salt("bc_profile_card_scroll")
+                        .max_height((screen.height() - 120.0).max(220.0))
+                        .show(ui, |ui| {
                     ui.vertical(|ui| {
                         // Top 96px banner
                         let (banner_r, _) =
@@ -6217,7 +6355,7 @@ fn render_profile_card_overlay<F>(
                             .inner_margin(Margin::same(16))
                             .show(ui, |ui| {
                                 ui.vertical(|ui| {
-                                    ui.horizontal_centered(|ui| {
+                                    ui.horizontal(|ui| {
                                         let av_tex = prof.user.avatar_url(128).and_then(|url| {
                                             images
                                                 .get_or_request(
@@ -6279,6 +6417,15 @@ fn render_profile_card_overlay<F>(
                                                         RichText::new("Loading profile details...")
                                                             .size(12.0)
                                                             .color(theme.text_muted),
+                                                    );
+                                                }
+                                                if let Some(error) = &prof.error {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "Showing cached user details — profile info unavailable: {error}"
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(theme.text_muted),
                                                     );
                                                 }
                                                 if let Some(p) = &pres {
@@ -6377,9 +6524,10 @@ fn render_profile_card_overlay<F>(
                                             state.notify_banner("Copied User ID!");
                                         }
                                     });
+                                    });
                                 });
-                            });
                     });
+                        });
                 });
         });
 }

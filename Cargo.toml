@@ -1,6 +1,6 @@
 [package]
 name = "buffcord"
-version = "3.2.0"
+version = "3.3.0"
 edition = "2021"
 authors = ["Buffer"]
 description = "BuffCord — Ultra-lightweight (<50 MB RAM), instant-launch pure-Rust native Discord client for Windows by Buffer, inspired by Vencord"
@@ -37,6 +37,9 @@ qrcode = { version = "0.14", default-features = false }
 # Pure-Rust image decoder for avatars, server icons, banners, emojis & attachments
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
+# Pure-Rust MP3 decoder for official Discord default `message1` notification sound
+puremp3 = "0.1"
+
 # Serialization & Encoding
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -51,6 +54,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Security_Cryptography",
+    "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Memory",

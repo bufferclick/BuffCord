@@ -14,6 +14,12 @@ static DISCORD_PING_WAV_U16: OnceLock<Vec<u16>> = OnceLock::new();
 #[cfg(target_os = "windows")]
 static FALLBACK_PING_WAV_U16: OnceLock<Vec<u16>> = OnceLock::new();
 
+const OFFICIAL_DISCORD_PING_URLS: [&str; 3] = [
+    "https://discord.com/assets/70ae9d5bc54e4e0954f9.mp3",
+    "https://discord.com/assets/dd920c06a01e5bb8b09678581e29d56f.mp3",
+    "https://canary.discord.com/assets/70ae9d5bc54e4e0954f9.mp3",
+];
+
 pub fn cached_ping_wav_path(data_dir: &Path) -> PathBuf {
     data_dir.join("sounds").join("discord_ping.wav")
 }
@@ -67,9 +73,80 @@ pub fn save_and_load_discord_ping_wav(data_dir: &Path, wav_bytes: &[u8]) -> bool
 }
 
 /// Returns true if Discord's official `message1` ping sound is already cached in memory.
-#[allow(dead_code)]
 pub fn has_cached_discord_ping() -> bool {
     DISCORD_PING_WAV_U16.get().is_some()
+}
+
+/// Decodes MP3 bytes into 16-bit stereo PCM WAV bytes using pure-Rust `puremp3`.
+pub fn decode_mp3_to_wav(mp3_bytes: &[u8]) -> Option<Vec<u8>> {
+    let (header, samples) = puremp3::read_mp3(mp3_bytes).ok()?;
+    let sample_rate = header.sample_rate.hz();
+    let mut pcm: Vec<u8> = Vec::with_capacity(64 * 1024);
+    for (left, right) in samples {
+        let l = (left.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        let r = (right.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        pcm.extend_from_slice(&l.to_le_bytes());
+        pcm.extend_from_slice(&r.to_le_bytes());
+        if pcm.len() > MAX_CACHED_WAV_BYTES - 64 {
+            break;
+        }
+    }
+    if pcm.len() < 128 {
+        return None;
+    }
+    let data_bytes = pcm.len() as u32;
+    let num_channels: u16 = 2;
+    let block_align: u16 = num_channels * 2;
+    let byte_rate: u32 = sample_rate * block_align as u32;
+
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&num_channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    wav.extend_from_slice(&pcm);
+    Some(wav)
+}
+
+/// Fetches and caches Discord's real official default `message1` notification sound once in the
+/// background so all pings use the authentic Discord sound with <0.1 ms playback latency.
+pub fn spawn_fetch_official_discord_ping(rt: &tokio::runtime::Handle, data_dir: PathBuf) {
+    if has_cached_discord_ping() {
+        return;
+    }
+    rt.spawn(async move {
+        let client = crate::discord::api::client();
+        for url in OFFICIAL_DISCORD_PING_URLS {
+            let Ok(resp) = client.get(url).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(bytes) = resp.bytes().await else {
+                continue;
+            };
+            // Discord's current hashed message1 asset is substantially larger than the legacy
+            // short MP3, so leave a 2 MiB ceiling while keeping fetches bounded.
+            if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+                continue;
+            }
+            if let Some(wav) = decode_mp3_to_wav(&bytes) {
+                if save_and_load_discord_ping_wav(&data_dir, &wav) {
+                    return;
+                }
+            }
+        }
+    });
 }
 
 /// Synthesizes a faithful warm woody two-tap marimba/kalimba notification pop matching

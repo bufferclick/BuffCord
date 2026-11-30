@@ -2,13 +2,13 @@
 
 > **Ultra-low-RAM pure-Rust native Windows Discord client made by Buffer — inspired by [Vencord](https://github.com/Vendicated/Vencord).**
 
-BuffCord **v3.2.0** completely replaces Electron and always-on Chromium WebView2 with a **100% pure-Rust native Discord client** (`tao` + `egui` + zero-GPU-driver Win32 GDI software rasterizer + native Rust Discord Gateway v9 & REST v9) — running at **~17–22 MB RAM**!
+BuffCord **v3.3.0** completely replaces Electron and always-on Chromium WebView2 with a **100% pure-Rust native Discord client** (`tao` + `egui` + zero-GPU-driver Win32 GDI software rasterizer + native Rust Discord Gateway v9 & REST v9) — running at **~17–22 MB RAM**!
 
 ---
 
-## Why BuffCord v3.2.0?
+## Why BuffCord v3.3.0?
 
-| Metric | Official Discord (Electron) | WebView2 Wrappers | **BuffCord v3.2.0 (`BC.exe`)** |
+| Metric | Official Discord (Electron) | WebView2 Wrappers | **BuffCord v3.3.0 (`BC.exe`)** |
 |---|---|---|---|
 | **Active RAM Usage** | ~350–650 MB | ~250–400 MB | **~17–22 MB** (single process!) |
 | **Game Mode / Background RAM** | ~300–500 MB | ~100–200 MB | **~5–10 MB** (0% CPU / 0% GPU) |
@@ -27,14 +27,17 @@ BuffCord **v3.2.0** completely replaces Electron and always-on Chromium WebView2
 - **Rich Embeds & Discord Components V2**: Full native rendering for Rich Embeds (thumbnails, full-width images, inline multi-column fields, author/footer icons, markdown) AND Discord **Components V2** (Containers with accent stripes & spoilers, Sections with Thumbnail/Button accessories, Text Displays with headings/subtext/masked links, Media Galleries, Files, Separators, Action Rows, Buttons, and Select Menus).
 - **1-Key Factory Reset (`Ctrl + Alt + Shift + F`)**: Press **`Ctrl + Alt + Shift + F`** anywhere inside BuffCord (or hold **`Ctrl + Shift + Alt`** and click **Add Account**) to completely wipe all saved accounts, tokens, QuickCSS, settings, profiles, and disk cache back to a clean first-run state.
 - **Zero-Emoji Native Discord Look**: Crisp monochrome geometric vector icons, native dark Windows title bar, authentic Discord layout (Server Rail, Channels/DMs, Chat Feed, Member List, User Panel).
-- **Non-Blank Native Profile Cards**: Click any avatar, username, `@mention`, or member list row to view full Discord Profile Cards (custom banner or accent color, avatar + status dot, badges, custom status, About Me bio, Discord & Server join dates, colored server roles, mutuals, and 1-click Message / Copy ID).
+- **Non-Blank Native Profile Cards**: Click any avatar, username, `@mention`, or member list row to view full Discord Profile Cards (custom banner or accent color, avatar + status dot, badges, custom status, About Me bio, Discord & Server join dates, colored server roles, mutuals, and 1-click Message / Copy ID). Cards are height-bounded and retain cached user details when profile enrichment is unavailable.
+- **Image Lightbox & Safe Browser Launch**: Click chat image attachments or embed thumbnails for an in-app full-size preview, then choose **Open Original in Browser**. Browser launch and native file dialogs run away from the UI event loop to avoid re-entrant Windows crashes.
+- **Stable Friends & Server Rails**: Separate server-icon texture caching from avatars and avoid fetching images for off-screen Friends, DM, and server rows, preventing large account lists from cycling through endless reloads.
+- **Centered Monochrome Login**: A centered pure black, white, and gray login experience, with no theme accent colors bleeding into the auth screen.
 - **Live QuickCSS Theme Engine**: Paste standard Discord/Vencord `:root` CSS variables (`--background-primary`, `--background-secondary`, `--background-tertiary`, `--brand-experiment`, `--text-normal`, `--radius`) and selectors (`.guilds`, `.sidebar`, `.chat`, `.composer`, `.profile-card`) in **BuffCord Settings -> QuickCSS** and watch your theme update live. Includes built-in **Midnight Obsidian** and **Pure OLED Black** presets.
 - **Official Discord QR Code, Email/Password (+ 2FA), & Token Login**: Scan the live QR code with your Discord mobile app for instant zero-captcha login, or sign in with Email/Password, Token, or the on-demand Browser Captcha popup.
 - **Multi-Account Switcher (DPAPI Vault)**: Save and switch between multiple Discord accounts in under a second. Tokens are encrypted at rest with Windows DPAPI (`CryptProtectData`).
 - **On-Demand Voice / Video / Screen Share (`WebScreenShareFixes`)**: Normal browsing spawns **zero** browser processes. Clicking a Voice channel or the Video Call button opens an isolated on-demand Call Window with Vencord-inspired `WebScreenShareFixes` (80 Mbps stream bitrate, Opus stereo audio, `srcObject` leak fix). Closing the Call Window destroys the WebView2 process completely so RAM drops straight back under 40 MB.
 - **Vencord-Inspired Pure-Rust Plugins**: `TurboChannelCache`, `NoTrack`, `GameModeStrip`, `WebScreenShareFixes`, `MessageLogger`, `ClearURLs`, `UltraLowMemory`, `CallTimer`, `HideBlockedMessages`, `NoReplyMention`, `SilentTyping`, `CompactMode`, and `QuickCSS`.
 - **Discord Quests, Friends, Pins, Search & Edit Profile**: Built natively into BuffCord.
-- **Authentic Discord Ping Alerts**: Plays Discord's ping sound via native Win32 audio + Windows 10/11 Toast notifications + taskbar flash on DMs, `@mentions`, replies, and optional `@everyone/@here`.
+- **Authentic Discord Ping Alerts**: Downloads and caches Discord's official default `message1` notification audio, decodes it in pure Rust to native Win32 PCM playback, and combines it with Windows 10/11 Toast notifications + taskbar flash on DMs, `@mentions`, replies, and optional `@everyone/@here`.
 
 ---
 
