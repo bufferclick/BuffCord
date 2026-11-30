@@ -362,28 +362,40 @@ pub fn is_foreground_owned_by_buffcord(
     false
 }
 
-/// Opens an external HTTP(S) link in the user's default Windows browser.
+/// Opens an external HTTP(S) link in the user's default Windows browser on a detached
+/// COM-STA worker thread so `ShellExecuteW` never pumps re-entrant Win32 messages into
+/// `tao`'s main event loop (which would otherwise crash the app!).
 #[cfg(target_os = "windows")]
 pub fn open_external_url(url: &str) {
     use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return;
     }
-    let op = wide_null("open");
-    let target = wide_null(url);
-    unsafe {
-        let _ = ShellExecuteW(
-            None,
-            PCWSTR(op.as_ptr()),
-            PCWSTR(target.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-    }
+    let url_owned = url.to_string();
+    std::thread::spawn(move || {
+        let op = wide_null("open");
+        let target = wide_null(&url_owned);
+        unsafe {
+            let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let _ = ShellExecuteW(
+                None,
+                PCWSTR(op.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if com_hr.is_ok() {
+                CoUninitialize();
+            }
+        }
+    });
 }
 
 #[cfg(not(target_os = "windows"))]

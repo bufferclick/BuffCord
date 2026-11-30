@@ -853,7 +853,17 @@ pub async fn send_message(
     self_user_id: &str,
 ) -> Result<DiscordMessage, String> {
     let url = format!("{API_BASE}/channels/{channel_id}/messages");
-    let mut payload = json!({ "content": content });
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let nonce = now_ms.saturating_sub(1_420_070_400_000) << 22;
+    let mut payload = json!({
+        "content": content,
+        "nonce": nonce.to_string(),
+        "tts": false,
+        "flags": 0
+    });
     if let Some(ref_id) = reply_to {
         payload["message_reference"] = json!({
             "message_id": ref_id,
@@ -1102,18 +1112,28 @@ pub async fn fetch_user_profile(
 }
 
 pub async fn open_dm(token: &str, recipient_id: &str) -> Result<DiscordChannel, String> {
-    let resp = client()
-        .post(format!("{API_BASE}/users/@me/channels"))
-        .headers(auth_headers(Some(token)))
-        .json(&json!({ "recipients": [recipient_id] }))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("Open DM HTTP {}", resp.status().as_u16()));
+    let url = format!("{API_BASE}/users/@me/channels");
+    let payloads = [
+        json!({ "recipients": [recipient_id] }),
+        json!({ "recipient_id": recipient_id }),
+    ];
+    let mut last_err = String::from("Open DM failed");
+    for body in payloads {
+        let resp = client()
+            .post(&url)
+            .headers(auth_headers(Some(token)))
+            .header(CONTENT_TYPE, "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+            return Ok(parse_channel(&val, None));
+        }
+        last_err = format!("Open DM HTTP {}", resp.status().as_u16());
     }
-    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
-    Ok(parse_channel(&val, None))
+    Err(last_err)
 }
 
 pub async fn fetch_pins(

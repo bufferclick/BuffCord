@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! **BuffCord (`BC.exe`) v3.0.0 — Pure-Rust Native Windows Discord Client by Buffer.**
+//! **BuffCord (`BC.exe`) v3.3.0 — Pure-Rust Native Windows Discord Client by Buffer.**
 //!
 //! Architecture:
 //! - 100% native Rust UI (`tao` + `egui` + Win32 GDI `DIBSection` software rasterizer)
@@ -87,6 +87,11 @@ enum AppEvent {
         result: Result<Vec<DiscordMessage>, String>,
         prepend: bool,
     },
+    MessageSent {
+        channel_id: String,
+        message: DiscordMessage,
+    },
+    AttachmentPicked(Option<std::path::PathBuf>),
     ProfileLoaded {
         user_id: String,
         result: Result<DiscordProfile, String>,
@@ -343,6 +348,7 @@ fn main() {
         .build()
         .expect("Failed to start BuffCord async runtime");
     let rt_handle = rt.handle().clone();
+    notify::spawn_fetch_official_discord_ping(&rt_handle, base_dir.clone());
 
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -1170,6 +1176,27 @@ fn main() {
                         }
                     }
                     needs_redraw = true;
+                }
+                AppEvent::MessageSent { channel_id, message } => {
+                    ui_state.users.insert(message.author.id.clone(), message.author.clone());
+                    let messages = ui_state.messages.entry(channel_id.clone()).or_default();
+                    if !messages.iter().any(|existing| existing.id == message.id) {
+                        messages.push(message);
+                        if messages.len() > 250 {
+                            let excess = messages.len() - 250;
+                            messages.drain(0..excess);
+                        }
+                    }
+                    if ui_state.selected_channel_id.as_deref() == Some(channel_id.as_str()) {
+                        ui_state.scroll_to_bottom = true;
+                    }
+                    needs_redraw = true;
+                }
+                AppEvent::AttachmentPicked(path) => {
+                    if let Some(path) = path {
+                        ui_state.pending_attachment = Some(path);
+                        needs_redraw = true;
+                    }
                 }
                 AppEvent::ProfileLoaded { user_id, result } => {
                     if let Some(ref mut active) = ui_state.active_profile {
@@ -2059,7 +2086,7 @@ fn execute_ui_action(
                             .to_string();
                         std::fs::read(&p).ok().map(|bytes| (name, bytes))
                     });
-                    if let Err(e) = api::send_message(
+                    match api::send_message(
                         &tok,
                         &channel_id,
                         &content,
@@ -2070,7 +2097,12 @@ fn execute_ui_action(
                     )
                     .await
                     {
-                        let _ = px.send_event(AppEvent::BannerNotice(format!("Send failed: {e}")));
+                        Ok(message) => {
+                            let _ = px.send_event(AppEvent::MessageSent { channel_id, message });
+                        }
+                        Err(e) => {
+                            let _ = px.send_event(AppEvent::BannerNotice(format!("Send failed: {e}")));
+                        }
                     }
                 });
             }
@@ -2125,9 +2157,15 @@ fn execute_ui_action(
             }
         }
         UiAction::PickAttachmentFile => {
-            if let Some(path) = pick_open_file(main_hwnd) {
-                ui.pending_attachment = Some(path);
-            }
+            // The native common-file dialog pumps Win32 messages. Keep it off Tao's UI thread to
+            // avoid re-entering the event-loop callback (the same class of crash as ShellExecuteW).
+            let px = proxy.clone();
+            rt.spawn_blocking(move || {
+                // Use an unowned dialog on the worker: cross-thread owner HWND messages could
+                // still synchronously re-enter Tao's main-window WndProc.
+                let path = pick_open_file(0);
+                let _ = px.send_event(AppEvent::AttachmentPicked(path));
+            });
         }
         UiAction::OpenUserProfile { user_id, guild_id } => {
             // Instant non-blank population from local cache, then enrich from Discord REST!
