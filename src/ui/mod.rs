@@ -3387,7 +3387,6 @@ fn render_discord_embed<F>(
                             images,
                             rt,
                             on_image,
-                            actions,
                             &theme,
                         );
                     }
@@ -3537,7 +3536,6 @@ fn render_thumbnail_image<F>(
     images: &mut ImageCache,
     rt: &tokio::runtime::Handle,
     on_image: &F,
-    actions: &mut Vec<UiAction>,
     theme: &BuffCordTheme,
 ) where
     F: Fn(DecodedImage) + Send + Sync + Clone + 'static,
@@ -3780,7 +3778,6 @@ fn render_message_component<F>(
                     images,
                     rt,
                     on_image,
-                    actions,
                     &theme,
                 );
             }
