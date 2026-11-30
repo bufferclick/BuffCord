@@ -26,7 +26,7 @@ mod renderer;
 mod ui;
 
 use accounts::{AccountStore, AuthenticatedAccount};
-use config::{data_dir, BuffCordConfig};
+use config::{data_dir, factory_reset_data_dir, BuffCordConfig};
 use discord::api::{self, LoginOutcome};
 use discord::gateway::{spawn_gateway, GatewayEvent, GatewayHandle, PingNotification};
 use discord::images::{DecodedImage, ImageCache};
@@ -46,7 +46,8 @@ use memory::{
     trim_process_tree_memory, write_clipboard_text, MemoryStats,
 };
 use notify::{
-    init_cached_ping_sound, play_ping_sound, register_windows_toast_aumid, show_ping_toast,
+    init_cached_ping_sound, play_ping_sound, register_windows_toast_aumid,
+    remove_windows_toast_aumid, show_ping_toast,
 };
 use renderer::GdiEguiRenderer;
 use std::collections::{HashMap, HashSet};
@@ -616,6 +617,7 @@ fn main() {
                     }
                     WindowEvent::ModifiersChanged(mods) => {
                         current_modifiers = mods;
+                        needs_redraw = true;
                     }
                     WindowEvent::CursorMoved { position, .. } => {
                         let scale = main_window.scale_factor() as f32;
@@ -1585,6 +1587,52 @@ fn execute_ui_action(
             *remote_auth = Some(spawn_qr_login(rt, move |ev| {
                 let _ = px.send_event(AppEvent::RemoteAuth(ev));
             }));
+        }
+        UiAction::FactoryReset => {
+            // 1. Stop all active network sessions & destroy any on-demand WebView2 window first
+            //    so no profile directory files are locked on Windows before deleting disk data.
+            if let Some(old) = gateway.take() {
+                old.stop();
+            }
+            if let Some(old) = remote_auth.take() {
+                old.stop();
+            }
+            *popup_webview = None;
+
+            // 2. Wipe all in-memory caches, textures, credentials & session state
+            images.clear_all();
+            renderer.release_surface();
+            prefetched_channels.clear();
+            *current_token = None;
+            *current_profile_id = None;
+            *stripped_game_mode = false;
+
+            // 3. Completely wipe %LOCALAPPDATA%\BuffCord and HKCU Toast AUMID registration
+            remove_windows_toast_aumid();
+            factory_reset_data_dir(base_dir);
+            register_windows_toast_aumid(base_dir);
+
+            // 4. Reset config, accounts, theme, window size & UI state back to fresh out-of-the-box defaults
+            *config = BuffCordConfig::default();
+            *accounts = AccountStore::default();
+            main_window.set_inner_size(LogicalSize::new(
+                config.window_width as f64,
+                config.window_height as f64,
+            ));
+
+            *ui = BuffCordUiState::new(APP_VERSION, config, false);
+            ui.login_status = Some(
+                "BuffCord factory reset complete — all local accounts, settings, QuickCSS, profiles, and cache were wiped."
+                    .to_string(),
+            );
+
+            // 5. Start fresh QR auth on the clean Login screen and trim working-set RAM
+            let px = proxy.clone();
+            *remote_auth = Some(spawn_qr_login(rt, move |ev| {
+                let _ = px.send_event(AppEvent::RemoteAuth(ev));
+            }));
+            trim_process_tree_memory();
+            ui.ram = measure_process_tree_memory();
         }
         UiAction::SwitchAccount(pid) => {
             if let Some(acc) = accounts.switch_to(&pid).cloned() {

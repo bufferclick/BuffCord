@@ -158,6 +158,15 @@ pub fn register_windows_toast_aumid(data_dir: &Path) {
     }
 }
 
+/// Removes BuffCord's HKCU AppUserModelID registry key during a full factory reset.
+pub fn remove_windows_toast_aumid() {
+    #[cfg(target_os = "windows")]
+    {
+        let reg_path = format!("Software\\Classes\\AppUserModelId\\{APP_USER_MODEL_ID}");
+        let _ = windows_registry::CURRENT_USER.remove_tree(&reg_path);
+    }
+}
+
 /// Plays the cached official Discord default ping sound (or fallback synthesis) asynchronously
 /// via Win32 `PlaySoundW`.
 #[cfg(target_os = "windows")]
