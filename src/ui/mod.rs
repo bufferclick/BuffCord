@@ -77,6 +77,7 @@ pub enum UiAction {
     SwitchAccount(String),
     RemoveAccount(String),
     StartAddAccount,
+    FactoryReset,
 
     // Navigation & Fetching
     SelectChannel { guild_id: Option<String>, channel_id: String },
@@ -2833,7 +2834,31 @@ fn render_account_menu(
                         });
                     }
                     ui.separator();
-                    if ui.button("+ Add Discord Account").clicked() {
+                    let reset_armed = ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.modifiers.alt)
+                        || crate::memory::ctrl_shift_alt_held();
+                    if reset_armed {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Factory Reset BuffCord")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(theme.red),
+                            )
+                            .on_hover_text(
+                                "Ctrl+Shift+Alt held: click to completely factory reset BuffCord and wipe all local data.",
+                            )
+                            .clicked()
+                        {
+                            state.show_account_menu = false;
+                            actions.push(UiAction::FactoryReset);
+                        }
+                    } else if ui
+                        .button("+ Add Discord Account")
+                        .on_hover_text("Add another Discord account (Hold Ctrl+Shift+Alt + click to factory reset BuffCord)")
+                        .clicked()
+                    {
                         state.show_account_menu = false;
                         actions.push(UiAction::StartAddAccount);
                     }
@@ -3236,13 +3261,37 @@ fn render_settings_modal(
                                     ui.add_space(6.0);
                                 }
                                 ui.add_space(8.0);
-                                if ui
+                                let reset_armed = ui.input(|i| {
+                                    i.modifiers.ctrl && i.modifiers.shift && i.modifiers.alt
+                                }) || crate::memory::ctrl_shift_alt_held();
+                                if reset_armed {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Factory Reset BuffCord")
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(theme.red),
+                                        )
+                                        .on_hover_text(
+                                            "Ctrl+Shift+Alt held: click to completely factory reset BuffCord and wipe all local data.",
+                                        )
+                                        .clicked()
+                                    {
+                                        keep_open = false;
+                                        actions.push(UiAction::FactoryReset);
+                                    }
+                                } else if ui
                                     .add(
                                         egui::Button::new(
                                             RichText::new("+ Add Another Discord Account")
                                                 .color(Color32::WHITE),
                                         )
                                         .fill(theme.accent),
+                                    )
+                                    .on_hover_text(
+                                        "Add another Discord account (Hold Ctrl+Shift+Alt + click to factory reset BuffCord)",
                                     )
                                     .clicked()
                                 {

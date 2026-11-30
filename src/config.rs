@@ -114,6 +114,25 @@ pub fn data_dir() -> PathBuf {
     PathBuf::from("buffcord_data")
 }
 
+/// Completely wipes all persistent BuffCord data (`config.json`, `accounts.json`, `cache/`,
+/// `profiles/`, `sounds/`, icons, etc.) and recreates a clean empty data directory.
+pub fn factory_reset_data_dir(dir: &Path) {
+    if dir.exists() {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+    let _ = fs::create_dir_all(dir);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +155,27 @@ mod tests {
         assert!(loaded.is_plugin_enabled("silent_typing"));
         assert!(loaded.is_plugin_enabled("turbo_cache"));
         assert_eq!(loaded.quick_css, "body { opacity: 0.99; }");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn factory_reset_wipes_all_files_and_dirs() {
+        let tmp = std::env::temp_dir().join("buffcord_factory_reset_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("profiles").join("acc_1")).unwrap();
+        fs::create_dir_all(tmp.join("cache")).unwrap();
+        fs::create_dir_all(tmp.join("sounds")).unwrap();
+        fs::write(tmp.join("config.json"), "{}").unwrap();
+        fs::write(tmp.join("accounts.json"), "{}").unwrap();
+        fs::write(tmp.join("cache").join("acc_1.json"), "{}").unwrap();
+        fs::write(tmp.join("profiles").join("acc_1").join("state.bin"), b"abc").unwrap();
+        fs::write(tmp.join("sounds").join("discord_ping.wav"), b"RIFF").unwrap();
+
+        factory_reset_data_dir(&tmp);
+
+        assert!(tmp.exists());
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
 
         let _ = fs::remove_dir_all(&tmp);
     }

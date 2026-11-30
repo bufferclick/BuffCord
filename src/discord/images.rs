@@ -85,6 +85,16 @@ impl ImageCache {
         }
     }
 
+    /// Drops every cached texture and pending/failed state (used on full factory reset).
+    pub fn clear_all(&mut self) {
+        self.small.clear();
+        self.small_order.clear();
+        self.large.clear();
+        self.large_order.clear();
+        self.inflight.clear();
+        self.failed.clear();
+    }
+
     pub fn get_or_request<F>(
         &mut self,
         url: &str,

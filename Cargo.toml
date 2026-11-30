@@ -1,6 +1,6 @@
 [package]
 name = "buffcord"
-version = "3.0.0"
+version = "3.0.1"
 edition = "2021"
 authors = ["Buffer"]
 description = "BuffCord — Ultra-lightweight (<50 MB RAM), instant-launch pure-Rust native Discord client for Windows by Buffer, inspired by Vencord"
@@ -57,6 +57,7 @@ windows = { version = "0.62", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

@@ -528,6 +528,24 @@ pub fn pick_open_file(_hwnd_raw: isize) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Checks directly via Win32 `GetAsyncKeyState` whether Ctrl + Shift + Alt are all held down.
+#[cfg(target_os = "windows")]
+pub fn ctrl_shift_alt_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+    };
+    unsafe {
+        GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
+            && GetAsyncKeyState(VK_SHIFT.0 as i32) < 0
+            && GetAsyncKeyState(VK_MENU.0 as i32) < 0
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ctrl_shift_alt_held() -> bool {
+    false
+}
+
 /// Strips common tracking query parameters (ClearURLs plugin).
 pub fn clean_url_tracking(url: &str) -> String {
     let Some((base, query)) = url.split_once('?') else {
