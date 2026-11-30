@@ -328,12 +328,10 @@ impl BuffCordTheme {
                                 }
                             }
                         }
-                        ".accent" => {
-                            if is_bg || prop == "color" || prop == "accent-color" {
-                                if let Some(c) = parse_css_color(&resolved) {
-                                    theme.accent = c;
-                                    theme.accent_hover = darken(c, 0.85);
-                                }
+                        ".accent" if is_bg || prop == "color" || prop == "accent-color" => {
+                            if let Some(c) = parse_css_color(&resolved) {
+                                theme.accent = c;
+                                theme.accent_hover = darken(c, 0.85);
                             }
                         }
                         _ => {}

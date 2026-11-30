@@ -905,6 +905,17 @@ fn render_channel_sidebar<F>(
         });
 }
 
+struct DmRow {
+    cid: String,
+    name: String,
+    av_url: Option<String>,
+    init: String,
+    peer_id: Option<String>,
+    mentions: u32,
+    unread: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_dm_sidebar<F>(
     ui: &mut Ui,
     state: &mut BuffCordUiState,
@@ -954,23 +965,39 @@ fn render_dm_sidebar<F>(
                 ui.add_space(4.0);
 
                 let turbo = config.is_plugin_enabled("turbo_cache");
-                let dms: Vec<(String, String, Option<String>, String, Option<String>, u32, bool)> =
-                    state
-                        .dm_channels
-                        .iter()
-                        .map(|c| {
-                            let peer = c.recipients.first();
-                            let av = peer.and_then(|u| u.avatar_url(64));
-                            let peer_id = peer.map(|u| u.id.clone());
-                            let name = c.display_name();
-                            let init: String = name.chars().take(1).collect::<String>().to_uppercase();
-                            let mentions = state.read_state.mention_counts.get(&c.id).copied().unwrap_or(0);
-                            let unread = state.read_state.unread_channels.contains(&c.id);
-                            (c.id.clone(), name, av, init, peer_id, mentions, unread)
-                        })
-                        .collect();
+                let dms: Vec<DmRow> = state
+                    .dm_channels
+                    .iter()
+                    .map(|c| {
+                        let peer = c.recipients.first();
+                        let av_url = peer.and_then(|u| u.avatar_url(64));
+                        let peer_id = peer.map(|u| u.id.clone());
+                        let name = c.display_name();
+                        let init: String = name.chars().take(1).collect::<String>().to_uppercase();
+                        let mentions = state.read_state.mention_counts.get(&c.id).copied().unwrap_or(0);
+                        let unread = state.read_state.unread_channels.contains(&c.id);
+                        DmRow {
+                            cid: c.id.clone(),
+                            name,
+                            av_url,
+                            init,
+                            peer_id,
+                            mentions,
+                            unread,
+                        }
+                    })
+                    .collect();
 
-                for (cid, name, av_url, init, peer_id, mentions, unread) in dms {
+                for DmRow {
+                    cid,
+                    name,
+                    av_url,
+                    init,
+                    peer_id,
+                    mentions,
+                    unread,
+                } in dms
+                {
                     let selected = state.main_view == MainView::Chat
                         && state.selected_channel_id.as_deref() == Some(cid.as_str());
                     let (rect, resp) =

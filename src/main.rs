@@ -1837,7 +1837,7 @@ fn execute_ui_action(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    rs.sort_by(|a, b| b.position.cmp(&a.position));
+                    rs.sort_by_key(|a| std::cmp::Reverse(a.position));
                     (nick, rs)
                 })
                 .unwrap_or((None, Vec::new()));

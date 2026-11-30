@@ -388,11 +388,11 @@ fn tokenize_inline<'a>(input: &'a str) -> Vec<InlineToken<'a>> {
         }
 
         // Bold **...**
-        if rest.starts_with("**") {
-            if let Some(end_off) = rest[2..].find("**") {
+        if let Some(after) = rest.strip_prefix("**") {
+            if let Some(end_off) = after.find("**") {
                 if end_off > 0 {
                     flush_plain(&mut out, plain_start, i);
-                    out.push(InlineToken::Bold(&rest[2..2 + end_off]));
+                    out.push(InlineToken::Bold(&after[..end_off]));
                     i += end_off + 4;
                     plain_start = i;
                     continue;
@@ -401,11 +401,11 @@ fn tokenize_inline<'a>(input: &'a str) -> Vec<InlineToken<'a>> {
         }
 
         // Underline __...__
-        if rest.starts_with("__") {
-            if let Some(end_off) = rest[2..].find("__") {
+        if let Some(after) = rest.strip_prefix("__") {
+            if let Some(end_off) = after.find("__") {
                 if end_off > 0 {
                     flush_plain(&mut out, plain_start, i);
-                    out.push(InlineToken::Underline(&rest[2..2 + end_off]));
+                    out.push(InlineToken::Underline(&after[..end_off]));
                     i += end_off + 4;
                     plain_start = i;
                     continue;
@@ -414,11 +414,11 @@ fn tokenize_inline<'a>(input: &'a str) -> Vec<InlineToken<'a>> {
         }
 
         // Strikethrough ~~...~~
-        if rest.starts_with("~~") {
-            if let Some(end_off) = rest[2..].find("~~") {
+        if let Some(after) = rest.strip_prefix("~~") {
+            if let Some(end_off) = after.find("~~") {
                 if end_off > 0 {
                     flush_plain(&mut out, plain_start, i);
-                    out.push(InlineToken::Strike(&rest[2..2 + end_off]));
+                    out.push(InlineToken::Strike(&after[..end_off]));
                     i += end_off + 4;
                     plain_start = i;
                     continue;

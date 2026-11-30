@@ -670,7 +670,7 @@ pub async fn fetch_user_profile(
                 .collect()
         })
         .unwrap_or_default();
-    guild_roles.sort_by(|a, b| b.position.cmp(&a.position));
+    guild_roles.sort_by_key(|a| std::cmp::Reverse(a.position));
 
     let mutual_guilds = val
         .get("mutual_guilds")
