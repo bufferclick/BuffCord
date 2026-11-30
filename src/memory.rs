@@ -260,9 +260,55 @@ pub fn trim_process_tree(webview_browser_pid: Option<u32>) {
 #[cfg(not(target_os = "windows"))]
 pub fn trim_process_tree(_webview_browser_pid: Option<u32>) {}
 
+/// Convenience wrapper for measuring `BC.exe` + all child processes.
+pub fn measure_process_tree_memory() -> MemoryStats {
+    measure_memory(None)
+}
+
+/// Convenience wrapper for trimming working set across `BC.exe` + all child processes.
+pub fn trim_process_tree_memory() {
+    trim_process_tree(None);
+}
+
+/// Checks if a Windows HWND is currently minimized (`IsIconic`).
+#[cfg(target_os = "windows")]
+pub fn is_window_minimized(hwnd_raw: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    unsafe { IsIconic(HWND(hwnd_raw as *mut core::ffi::c_void)).as_bool() }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_window_minimized(_hwnd_raw: isize) -> bool {
+    false
+}
+
+/// Flashes the Windows taskbar button when a ping arrives while unfocused.
+#[cfg(target_os = "windows")]
+pub fn flash_taskbar_window(hwnd_raw: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FlashWindowEx, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG,
+    };
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd: HWND(hwnd_raw as *mut core::ffi::c_void),
+        dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+        uCount: 3,
+        dwTimeout: 0,
+    };
+    unsafe {
+        let _ = FlashWindowEx(&info);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn flash_taskbar_window(_hwnd_raw: isize) {}
+
 /// Checks whether the current Windows foreground window belongs to BuffCord or a
 /// native dialog owned by BuffCord (e.g. file upload picker, avatar picker, or
 /// WebView2 screen-share picker dialog).
+#[allow(dead_code)]
 #[cfg(target_os = "windows")]
 pub fn is_foreground_owned_by_buffcord(
     main_hwnd: isize,
@@ -307,6 +353,7 @@ pub fn is_foreground_owned_by_buffcord(
     }
 }
 
+#[allow(dead_code)]
 #[cfg(not(target_os = "windows"))]
 pub fn is_foreground_owned_by_buffcord(
     _main_hwnd: isize,
@@ -364,4 +411,162 @@ pub fn wide_null(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+/// Reads UTF-8 text from the native Windows clipboard (`CF_UNICODETEXT`).
+#[cfg(target_os = "windows")]
+pub fn read_clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let ptr = GlobalLock(HGLOBAL(handle.0)) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 && len < 2 * 1024 * 1024 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(HGLOBAL(handle.0));
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn read_clipboard_text() -> Option<String> {
+    None
+}
+
+/// Writes UTF-8 text to the native Windows clipboard (`CF_UNICODETEXT`).
+#[cfg(target_os = "windows")]
+pub fn write_clipboard_text(text: &str) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    const CF_UNICODETEXT: u32 = 13;
+    let wide = wide_null(text);
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn write_clipboard_text(_text: &str) {}
+
+/// Opens the native Windows File Open dialog and returns the selected file path.
+#[cfg(target_os = "windows")]
+pub fn pick_open_file(hwnd_raw: isize) -> Option<std::path::PathBuf> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let mut file_buf = vec![0u16; 4096];
+    let filter: Vec<u16> = "All Files (*.*)\0*.*\0Images (*.png;*.jpg;*.gif;*.webp)\0*.png;*.jpg;*.jpeg;*.gif;*.webp\0\0"
+        .encode_utf16()
+        .collect();
+    let title = wide_null("Attach a file in BuffCord");
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: HWND(hwnd_raw as *mut core::ffi::c_void),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    unsafe {
+        if GetOpenFileNameW(&mut ofn).as_bool() {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+            if end > 0 {
+                return Some(std::path::PathBuf::from(String::from_utf16_lossy(
+                    &file_buf[..end],
+                )));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn pick_open_file(_hwnd_raw: isize) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Strips common tracking query parameters (ClearURLs plugin).
+pub fn clean_url_tracking(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (query_part, frag) = match query.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (query, None),
+    };
+    let kept: Vec<&str> = query_part
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+            !(key.starts_with("utm_")
+                || matches!(
+                    key.as_str(),
+                    "fbclid"
+                        | "gclid"
+                        | "dclid"
+                        | "si"
+                        | "igsh"
+                        | "igshid"
+                        | "mc_cid"
+                        | "mc_eid"
+                        | "ref_src"
+                        | "ref_url"
+                        | "feature"
+                ))
+        })
+        .collect();
+
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
 }
