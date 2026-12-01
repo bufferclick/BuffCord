@@ -351,7 +351,10 @@ where
                     );
                 }
                 InlineToken::CustomEmoji { name, id, animated } => {
-                    let ext = if animated { "webp" } else { "png" };
+                    // Discord serves animated custom emoji as GIF; static emoji are PNG.
+                    // The native renderer currently displays the first GIF frame and offers the
+                    // original media in the image preview for full playback.
+                    let ext = if animated { "gif" } else { "png" };
                     let url = format!("https://cdn.discordapp.com/emojis/{id}.{ext}?size=48");
                     let cb = on_image.clone();
                     if let Some(tex) = images.get_or_request(&url, ImageKind::Emoji, rt, cb) {

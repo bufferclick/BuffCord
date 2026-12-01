@@ -6,7 +6,7 @@
 //!   crisp dark slate sidebars, subtle 1px hairlines (zero harsh separators), pinned bottom
 //!   floating user dock, full-window Discord-style Settings view, grouped chat feed with
 //!   hover-only action toolbar, dimmed-backdrop native Profile Cards, and two-column QR login.
-//! - Zero Unicode emojis in BuffCord chrome — crisp geometric vector icons throughout.
+//! - Native Unicode emoji fallback for chat; crisp geometric vector icons throughout BuffCord chrome.
 
 pub mod markdown;
 pub mod widgets;
@@ -32,7 +32,7 @@ use crate::ui::widgets::{
 };
 use egui::{
     pos2, vec2, Align, Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key,
-    Layout, Margin, Order, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui,
+    Layout, Margin, Order, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -191,6 +191,7 @@ pub struct BuffCordUiState {
     // Popouts & Panels
     pub active_profile: Option<DiscordProfile>,
     pub lightbox_image_url: Option<String>,
+    pub hovered_message: Option<(String, String, String)>,
     pub show_account_menu: bool,
     pub show_status_menu: bool,
     pub show_settings: bool,
@@ -289,6 +290,7 @@ impl BuffCordUiState {
 
             active_profile: None,
             lightbox_image_url: None,
+            hovered_message: None,
             show_account_menu: false,
             show_status_menu: false,
             show_settings: false,
@@ -394,6 +396,24 @@ where
     state.theme.apply_to_egui(ctx);
     let mut actions = Vec::new();
     let factory_chord = is_factory_reset_chord_held(ctx);
+
+    // Discord-style quick reply: press R while a message (or its hover toolbar) is under
+    // the pointer. Don't steal R from an active text field or trigger in another view.
+    if state.main_view == MainView::Chat
+        && !ctx.wants_keyboard_input()
+        && ctx.input(|i| i.key_pressed(Key::R))
+    {
+        if let (Some(channel_id), Some((hovered_channel, message_id, author_name))) =
+            (state.selected_channel_id.as_ref(), state.hovered_message.clone())
+        {
+            if channel_id == &hovered_channel {
+                state.replying_to = Some((message_id, author_name));
+            }
+        }
+    }
+    if state.main_view != MainView::Chat {
+        state.hovered_message = None;
+    }
 
     // Global Ctrl + Alt + Shift + F Factory Reset shortcut (works anywhere in BuffCord!)
     if factory_chord && ctx.input(|i| i.key_pressed(Key::F)) {
@@ -2981,6 +3001,28 @@ fn render_message_row<F>(
                                         .color(theme.text_muted),
                                 );
                             }
+                        } else if att.is_video() {
+                            Frame::new()
+                                .fill(theme.bg_secondary)
+                                .corner_radius(CornerRadius::same(8))
+                                .stroke(Stroke::new(1.0_f32, theme.border_subtle))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("▶").size(16.0).color(theme.text_link));
+                                        ui.label(
+                                            RichText::new(&att.filename)
+                                                .strong()
+                                                .size(12.5)
+                                                .color(theme.text_header),
+                                        );
+                                        if secondary_button(ui, "Watch video", &theme).clicked() {
+                                            actions.push(UiAction::OpenUrl(
+                                                if att.proxy_url.is_empty() { att.url.clone() } else { att.proxy_url.clone() },
+                                            ));
+                                        }
+                                    });
+                                });
                         } else {
                             Frame::new()
                                 .fill(theme.bg_secondary)
@@ -3104,20 +3146,32 @@ fn render_message_row<F>(
         })
         .response;
 
-    // Subtle row highlight + floating Discord hover action bar (ONLY when hovering this message!)
-    let hovered = ui.rect_contains_pointer(row_resp.rect);
+    // Keep the action bar alive as the pointer moves from the message onto the toolbar.
+    // Previously visibility depended only on the message rect, so entering Reply made the
+    // bar disappear before the click could register (a hover flicker/unclickable button).
+    let button_count = if is_mine { 4.0 } else { 2.0 };
+    let bar_w = button_count * 34.0 + (button_count - 1.0) * 3.0 + 12.0;
+    let bar_pos = pos2(
+        (row_resp.rect.max.x - bar_w - 14.0).max(row_resp.rect.min.x + 60.0),
+        (row_resp.rect.min.y - 42.0).max(ui.ctx().screen_rect().top()),
+    );
+    let action_bar_rect = Rect::from_min_size(bar_pos, vec2(bar_w, 40.0));
+    let pointer_pos = ui.ctx().pointer_interact_pos();
+    let hovered = pointer_pos.is_some_and(|p| {
+        row_resp.rect.contains(p) || action_bar_rect.contains(p)
+    });
     if hovered {
+        state.hovered_message = Some((
+            msg.channel_id.clone(),
+            msg.id.clone(),
+            msg.author.display_name().to_string(),
+        ));
         // Left mention stripe or subtle tint overlay
         if msg.mentions_me {
             let bar = Rect::from_min_size(row_resp.rect.min, vec2(3.0, row_resp.rect.height()));
             ui.painter().rect_filled(bar, CornerRadius::ZERO, theme.yellow);
         }
 
-        let bar_w = if is_mine { 116.0 } else { 62.0 };
-        let bar_pos = pos2(
-            (row_resp.rect.max.x - bar_w - 14.0).max(row_resp.rect.min.x + 60.0),
-            row_resp.rect.min.y - 6.0,
-        );
         Area::new(Id::new(("bc_msg_actions", &msg.id)))
             .order(Order::Foreground)
             .fixed_pos(bar_pos)
@@ -3129,11 +3183,11 @@ fn render_message_row<F>(
                     .inner_margin(Margin::symmetric(4, 2))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.spacing_mut().item_spacing.x = 3.0;
                             if icon_button(
                                 ui,
                                 VectorIcon::Reply,
-                                24.0,
+                                34.0,
                                 false,
                                 "Reply",
                                 &theme,
@@ -3148,7 +3202,7 @@ fn render_message_row<F>(
                             if icon_button(
                                 ui,
                                 VectorIcon::Copy,
-                                24.0,
+                                34.0,
                                 false,
                                 "Copy message text",
                                 &theme,
@@ -3161,7 +3215,7 @@ fn render_message_row<F>(
                                 if icon_button(
                                     ui,
                                     VectorIcon::Edit,
-                                    24.0,
+                                    34.0,
                                     false,
                                     "Edit message",
                                     &theme,
@@ -3175,7 +3229,7 @@ fn render_message_row<F>(
                                 if icon_button(
                                     ui,
                                     VectorIcon::Trash,
-                                    24.0,
+                                    34.0,
                                     false,
                                     "Delete message",
                                     &theme,
@@ -3191,6 +3245,8 @@ fn render_message_row<F>(
                         });
                     });
             });
+    } else if state.hovered_message.as_ref().is_some_and(|(_, id, _)| id == &msg.id) {
+        state.hovered_message = None;
     }
 }
 
@@ -3372,6 +3428,12 @@ fn render_discord_embed<F>(
                                 render_markdown_with_actions(
                                     ui, d, state, config, images, rt, on_image, actions,
                                 );
+                            }
+                            if let Some(video_url) = emb.url.as_deref().filter(|u| is_youtube_url(u)) {
+                                ui.add_space(4.0);
+                                if secondary_button(ui, "▶  Watch on YouTube", &theme).clicked() {
+                                    actions.push(UiAction::OpenUrl(video_url.to_string()));
+                                }
                             }
                         },
                     );
@@ -3577,6 +3639,25 @@ fn render_thumbnail_image<F>(
             theme.text_muted,
         );
     }
+}
+
+fn is_youtube_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let host = rest
+        .split(['/', '?', '#', ':'])
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches("www.")
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "youtube.com" | "m.youtube.com" | "youtu.be" | "youtube-nocookie.com"
+    )
 }
 
 fn resolve_component_media_url(raw_url: &str, attachments: &[DiscordAttachment]) -> String {
@@ -4197,7 +4278,7 @@ fn render_composer_dock(
                 } else {
                     format!("Message {}", ch.display_name())
                 };
-                let input_w = (ui.available_width() - 40.0).max(120.0);
+                let input_w = (ui.available_width() - 82.0).max(120.0);
                 let resp = ui.add(
                     TextEdit::singleline(&mut state.composer_text)
                         .frame(false)
@@ -4215,6 +4296,24 @@ fn render_composer_dock(
                         actions.push(UiAction::TriggerTyping(ch.id.clone()));
                     }
                 }
+
+                let emoji_menu = ui.menu_button("😀", |ui| {
+                    ui.set_max_width(236.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for emoji in [
+                            "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😍",
+                            "🥰", "😎", "🤔", "😭", "😡", "👍", "👎", "👏", "🙏", "❤️",
+                            "🔥", "🎉", "✨", "💯", "💀", "🤝", "👀", "✅",
+                        ] {
+                            if ui.button(emoji).clicked() {
+                                state.composer_text.push_str(emoji);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                })
+                .response;
+                let _ = emoji_menu.on_hover_text("Insert emoji");
 
                 let send_pressed = (resp.lost_focus()
                     && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift))
@@ -4938,6 +5037,9 @@ fn render_settings_plugins(
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                // A panel child otherwise inherits the scroll area's full remaining height;
+                // cap it to the actual settings-card content so the toggle doesn't float mid-card.
+                ui.set_max_height(104.0);
                 ui.horizontal_top(|ui| {
                     // Left vertical text block (explicitly width-bounded so switch stays right!)
                     let text_w = (ui.available_width() - 56.0).max(180.0);
@@ -5433,8 +5535,9 @@ fn render_login_screen(
     theme.bg_modifier_selected = Color32::from_rgb(0x2A, 0x2A, 0x2A);
     theme.bg_modifier_hover = Color32::from_rgb(0x20, 0x20, 0x20);
     theme.bg_message_hover = Color32::from_rgb(0x20, 0x20, 0x20);
-    theme.accent = Color32::WHITE;
-    theme.accent_hover = Color32::from_rgb(0xD8, 0xD8, 0xD8);
+    // Primary actions use a black fill with white labels (avoid the old white-on-white button).
+    theme.accent = Color32::BLACK;
+    theme.accent_hover = Color32::from_rgb(0x28, 0x28, 0x28);
     theme.text_header = Color32::WHITE;
     theme.text_normal = Color32::from_rgb(0xE8, 0xE8, 0xE8);
     theme.text_muted = Color32::from_rgb(0xA0, 0xA0, 0xA0);
@@ -5448,8 +5551,13 @@ fn render_login_screen(
 
     egui::CentralPanel::default()
         .frame(Frame::new().fill(theme.bg_tertiary))
-        .show(ctx, |ui| {
-            ui.centered_and_justified(|ui| {
+        .show(ctx, |_ui| {
+            // Use a viewport-anchored Area. centered_and_justified expands its child to the
+            // remaining panel height in egui, which placed this variable-height card at the top.
+            Area::new(Id::new("bc_login_center_card"))
+                .order(Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
                 Frame::new()
                     .fill(Color32::from_rgb(0x08, 0x08, 0x08))
                     .corner_radius(CornerRadius::same(12))
@@ -5472,7 +5580,7 @@ fn render_login_screen(
                                         ui.painter().rect_filled(
                                             ir,
                                             CornerRadius::same(7),
-                                            theme.accent,
+                                            Color32::WHITE,
                                         );
                                         paint_icon(
                                             ui.painter(),
@@ -5628,7 +5736,7 @@ fn render_login_screen(
                                             ui.add_space(8.0);
                                             if secondary_button(
                                                 ui,
-                                                "Complete Captcha in Popup Window",
+                                                "Continue in Discord Login Window",
                                                 &theme,
                                             )
                                             .clicked()

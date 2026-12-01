@@ -291,6 +291,16 @@ impl DiscordAttachment {
             || lower.ends_with(".jpeg")
             || lower.ends_with(".webp")
             || lower.ends_with(".gif")
+            || lower.ends_with(".avif")
+    }
+
+    pub fn is_video(&self) -> bool {
+        self.content_type
+            .as_deref()
+            .is_some_and(|mime| mime.starts_with("video/"))
+            || [".mp4", ".webm", ".mov", ".m4v"]
+                .iter()
+                .any(|ext| self.filename.to_ascii_lowercase().ends_with(ext))
     }
 }
 
