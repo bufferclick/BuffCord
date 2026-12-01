@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! **BuffCord (`BC.exe`) v3.3.0 — Pure-Rust Native Windows Discord Client by Buffer.**
+//! **BuffCord (`BC.exe`) v3.3.1 — Pure-Rust Native Windows Discord Client by Buffer.**
 //!
 //! Architecture:
 //! - 100% native Rust UI (`tao` + `egui` + Win32 GDI `DIBSection` software rasterizer)
@@ -110,6 +110,7 @@ enum AppEvent {
         result: Result<DiscordUser, String>,
     },
     CaptchaTokenCaptured(String),
+    OpenCaptchaPopup,
     RamUpdated(MemoryStats),
     TrayMenu(String),
     TrayRestore,
@@ -177,6 +178,26 @@ fn setup_native_fonts(ctx: &egui::Context) {
                 .or_default()
                 .insert(0, "segoe_ui".to_owned());
             break;
+        }
+    }
+
+    // Windows stores emoji and many Discord-style channel symbols in a separate font.
+    // Add it as a true glyph fallback for both normal text and monospace/code text so
+    // channel names, messages, reactions, and emoji-picker entries don't become tofu boxes.
+    for (name, path) in [
+        ("segoe_emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
+        ("segoe_symbol", r"C:\Windows\Fonts\seguisym.ttf"),
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                let fallbacks = fonts.families.entry(family).or_default();
+                if !fallbacks.iter().any(|font| font == name) {
+                    fallbacks.push(name.to_owned());
+                }
+            }
         }
     }
     ctx.set_fonts(fonts);
@@ -807,6 +828,31 @@ fn main() {
                     ui_state.notify_banner(msg);
                     needs_redraw = true;
                 }
+                AppEvent::OpenCaptchaPopup => {
+                    if popup_webview.is_some() {
+                        ui_state.login_error = Some("A BuffCord popup window is already open.".to_string());
+                    } else {
+                        let profile_id = current_profile_id
+                            .clone()
+                            .unwrap_or_else(|| "captcha_login".to_string());
+                        popup_webview = spawn_popup_webview(
+                            target,
+                            proxy.clone(),
+                            &base_dir,
+                            &profile_id,
+                            "https://discord.com/login",
+                            "BuffCord - Discord Login",
+                            None,
+                            PopupKind::CaptchaLogin,
+                        );
+                        if popup_webview.is_none() {
+                            ui_state.login_error = Some(
+                                "Could not create the Discord login window. Use the QR code login instead.".to_string(),
+                            );
+                        }
+                    }
+                    needs_redraw = true;
+                }
                 AppEvent::TrayRestore => {
                     main_window.set_visible(true);
                     bring_hwnd_to_front(main_hwnd);
@@ -1042,7 +1088,7 @@ fn main() {
                         LoginOutcome::CaptchaRequired => {
                             ui_state.login_needs_captcha = true;
                             ui_state.login_error = Some(
-                                "Discord requested a captcha check. Use the QR Code tab (instant, zero captcha!) or click Complete Captcha in Popup."
+                                "Discord requested a captcha check. The recommended official sign-in is the QR code; you can also continue in the deferred Discord Login window."
                                     .to_string(),
                             );
                         }
@@ -1841,19 +1887,9 @@ fn execute_ui_action(
             }));
         }
         UiAction::OpenCaptchaLoginWindow => {
-            let pid = current_profile_id
-                .clone()
-                .unwrap_or_else(|| "captcha_login".to_string());
-            *popup_webview = spawn_popup_webview(
-                target,
-                proxy.clone(),
-                base_dir,
-                &pid,
-                "https://discord.com/login",
-                "BuffCord - Discord Captcha Login",
-                None,
-                PopupKind::CaptchaLogin,
-            );
+            // Defer WebView2 creation into its own Tao user event, not the egui redraw callback.
+            // Creating a native child window while that callback is borrowed can re-enter WndProc.
+            let _ = proxy.send_event(AppEvent::OpenCaptchaPopup);
         }
         UiAction::StartAddAccount => {
             ui.show_login = true;
